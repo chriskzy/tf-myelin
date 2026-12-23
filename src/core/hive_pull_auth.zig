@@ -6,6 +6,8 @@
 const std = @import("std");
 const w = @import("hive_work_protocol.zig");
 const d = @import("hive_work_durable.zig");
+const log_storage = @import("hive_work_log_local.zig");
+const log_receipt = @import("hive_authenticated_log.zig");
 const crypto = @import("hive_crypto.zig");
 const r = @import("hive_result_receipt.zig");
 const zero: w.Digest = @splat(0);
@@ -135,6 +137,18 @@ pub fn Challenges(comptime capacity: usize) type {
         // LocalPermit must be independently supplied by a local/owned worker
         // policy boundary; a signature alone never asserts real resources or consent.
         pub fn claimLocal(self: *Self, comptime work_capacity: usize, local: *d.Local(work_capacity), policy: w.Policy, permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
+            const ttl = try self.consume(policy, permit, workers, envelope, now);
+            return local.claim(policy, permit, now, ttl);
+        }
+        /// Same single-use authentication, now applied to the synced event log.
+        /// A trusted owner binds this logical queue and challenge issuer in its
+        /// local manifest; no network participant can choose the storage handle.
+        pub fn claimLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
+            const ttl = try self.consume(local.policy, permit, workers, envelope, now);
+            try local.state.book.requireReceiptFloor(local.policy, permit, log_receipt.envelope_bytes);
+            return local.claim(permit, now, ttl);
+        }
+        fn consume(self: *Self, policy: w.Policy, permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !u64 {
             if (!policy.enabled or same(self.coordinator, zero) or !permit.consent or permit.foreground_busy or !permit.thermal_ok or !permit.memory_fit) return error.NotAllowed;
             if (now < self.last_tick) return error.ClockRewind;
             self.last_tick = now; // even an expired/refused request cannot rewind time
@@ -157,7 +171,7 @@ pub fn Challenges(comptime capacity: usize) type {
             // a new challenge, not retransmission under the old authorization.
             self.slots[i] = null;
             self.last_tick = now;
-            return try local.claim(policy, permit, now, p.ttl);
+            return p.ttl;
         }
     };
 }

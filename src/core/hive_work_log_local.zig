@@ -126,7 +126,7 @@ pub fn LocalLog(comptime capacity: usize) type {
             self.file.close(self.io);
             self.poisoned = true;
         }
-        fn ensureHealthy(self: *const Self) !void {
+        pub fn ensureHealthy(self: *const Self) !void {
             if (self.poisoned) return error.PoisonedLog;
             if (self.pending_anchor != null) return error.RotationPending;
         }
