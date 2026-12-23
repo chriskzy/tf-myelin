@@ -6,11 +6,12 @@ const h = @import("hive_pull_auth.zig");
 const s = @import("hive_work_log_local.zig");
 const j = @import("hive_journal.zig");
 const a = @import("hive_authenticated_log.zig");
+const q = @import("hive_result_quorum.zig");
 const t = std.testing;
 const policy: w.Policy = .{ .enabled = true };
 const queue1: w.Digest = @splat(8);
 const queue2: w.Digest = @splat(9);
-const work: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = a.envelope_bytes };
+const work: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = q.envelope_bytes };
 const result: w.Result = .{ .artifact = @splat(11), .evidence = @splat(12) };
 fn pin(k: c.MLDSA65.KeyPair) r.Worker {
     return .{ .id = c.keyIdFromPublicKey(k.public_key), .public_key = c.publicKeyB64(k.public_key) };
@@ -152,4 +153,14 @@ test "signed log pull refuses incompatible legacy receipt budgets before claimin
     try t.expectError(error.TransferBudget, challenges.claimLog(4, &log, permit(pins[0].id), &pins, &request, 2));
     try t.expectEqual(@as(u64, 1), log.state.seq);
     try t.expectError(error.StaleChallenge, challenges.claimLog(4, &log, permit(pins[0].id), &pins, &request, 2));
+    // A v2 producer receipt fits, but an independent review receipt does not.
+    // This distinct queue must also remain unleased, not unreviewable.
+    var result_only = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "result-only.bin", policy);
+    defer result_only.close();
+    var unreviewable = work;
+    unreviewable.receipt_bytes = a.envelope_bytes;
+    _ = try result_only.add(unreviewable);
+    const req2 = try signedPull(try challenges.issue(policy, &pins, pins[0].id, 2, 10), k);
+    try t.expectError(error.TransferBudget, challenges.claimLog(4, &result_only, permit(pins[0].id), &pins, &req2, 3));
+    try t.expectEqual(@as(u64, 1), result_only.state.seq);
 }

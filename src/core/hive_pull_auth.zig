@@ -8,6 +8,7 @@ const w = @import("hive_work_protocol.zig");
 const d = @import("hive_work_durable.zig");
 const log_storage = @import("hive_work_log_local.zig");
 const log_receipt = @import("hive_authenticated_log.zig");
+const quorum = @import("hive_result_quorum.zig");
 const crypto = @import("hive_crypto.zig");
 const r = @import("hive_result_receipt.zig");
 const zero: w.Digest = @splat(0);
@@ -145,7 +146,9 @@ pub fn Challenges(comptime capacity: usize) type {
         /// local manifest; no network participant can choose the storage handle.
         pub fn claimLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
             const ttl = try self.consume(local.policy, permit, workers, envelope, now);
-            try local.state.book.requireReceiptFloor(local.policy, permit, log_receipt.envelope_bytes);
+            // Every signed assignment must also fit a compact independent
+            // validator receipt; an unreviewable job is refused before a lease.
+            try local.state.book.requireReceiptFloor(local.policy, permit, @max(log_receipt.envelope_bytes, quorum.envelope_bytes));
             return local.claim(permit, now, ttl);
         }
         fn consume(self: *Self, policy: w.Policy, permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !u64 {
