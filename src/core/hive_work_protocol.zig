@@ -126,6 +126,17 @@ pub fn Book(comptime capacity: usize) type {
             self.len += 1;
             return key;
         }
+        /// A versioned receipt adapter must never lease compatible work that
+        /// cannot carry its authenticated result. Conservative refusal of a
+        /// mixed-version queue avoids changing the ordinary event-log selector.
+        pub fn requireReceiptFloor(self: *const Self, policy: Policy, permit: LocalPermit, minimum: u32) !void {
+            if (minimum > policy.max_receipt_bytes) return error.TransferBudget;
+            for (self.records[0..self.len]) |record| {
+                if (record.status == .submitted) continue;
+                record.work.validate(policy) catch continue;
+                if (permit.allows(record.work, policy) and record.work.receipt_bytes < minimum) return error.TransferBudget;
+            }
+        }
         pub fn claim(self: *Self, policy: Policy, permit: LocalPermit, now: u64, ttl: u64) !?Lease {
             try self.advance(now);
             if (!policy.enabled or ttl == 0 or ttl > policy.max_lease_ticks) return error.NotAllowed;
