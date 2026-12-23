@@ -141,6 +141,11 @@ pub fn Book(comptime capacity: usize) type {
             }
             return null;
         }
+        /// Trusted coordinator lookup for the signed-receipt gate; never exposed over transport.
+        pub fn lookupWork(self: *const Self, key: Digest) ?Work {
+            for (self.records[0..self.len]) |r| if (std.mem.eql(u8, &r.key, &key)) return r.work;
+            return null;
+        }
         pub fn submit(self: *Self, lease: Lease, result: Result, now: u64) !Submission {
             try self.advance(now);
             const r = self.find(lease.task) orelse return error.UnknownTask;
