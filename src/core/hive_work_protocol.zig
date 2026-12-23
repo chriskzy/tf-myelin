@@ -86,6 +86,7 @@ pub const LocalPermit = struct {
 };
 pub const Lease = struct { task: Digest, peer: Digest, epoch: u64, expires: u64 };
 pub const Result = struct { artifact: Digest, evidence: Digest };
+pub const Recorded = struct { lease: Lease, result: Result };
 pub const Submission = enum { recorded_unverified, duplicate };
 const Status = enum { queued, leased, submitted };
 const Record = struct {
@@ -144,6 +145,16 @@ pub fn Book(comptime capacity: usize) type {
         /// Trusted coordinator lookup for the signed-receipt gate; never exposed over transport.
         pub fn lookupWork(self: *const Self, key: Digest) ?Work {
             for (self.records[0..self.len]) |r| if (std.mem.eql(u8, &r.key, &key)) return r.work;
+            return null;
+        }
+        /// Trusted local lookup only: does not establish result correctness.
+        pub fn lookupRecorded(self: *const Self, key: Digest) ?Recorded {
+            for (self.records[0..self.len]) |r| {
+                if (r.status == .submitted and std.mem.eql(u8, &r.key, &key)) return .{
+                    .lease = .{ .task = r.key, .peer = r.peer, .epoch = r.epoch, .expires = r.expires },
+                    .result = r.result.?,
+                };
+            }
             return null;
         }
         pub fn submit(self: *Self, lease: Lease, result: Result, now: u64) !Submission {
