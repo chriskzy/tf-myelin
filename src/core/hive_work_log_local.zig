@@ -47,6 +47,12 @@ pub const BatchAdd = struct {
     len: usize = 0,
 };
 
+pub const max_claim_batch = 8;
+pub const ClaimBatch = struct {
+    leases: [max_claim_batch]?w.Lease = @splat(null),
+    len: usize = 0,
+};
+
 pub fn LocalLog(comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -273,6 +279,46 @@ pub fn LocalLog(comptime capacity: usize) type {
             }
             if (used != 0) try self.commitFrames(next, frames[0..used]);
             return result;
+        }
+        /// Trusted owner-side producer primitive only. A future wire batch
+        /// must authenticate the count with a versioned single-use challenge
+        /// and commit the owner manifest before returning an acknowledgement.
+        /// Ordinary FIFO frame selection and replay remain the only state
+        /// transitions, including same-tick no-work handling. Credit refusal
+        /// anywhere in the scratch prefix aborts the entire batch.
+        pub fn claimBatchWithCredit(self: *Self, permit: w.LocalPermit, now: u64, ttl: u64, count: usize, credit: w.ClaimCredit) !ClaimBatch {
+            try self.ensureHealthy();
+            if (count == 0 or count > max_claim_batch) return error.InvalidClaimBatch;
+            if (self.queue_id) |id| self.requireQueue(id) catch |err| {
+                self.poisoned = true;
+                return err;
+            };
+            var result: ClaimBatch = .{};
+            var frames: [max_claim_batch * l.record_bytes]u8 = undefined;
+            var next = self.state;
+            var used: usize = 0;
+            for (0..count) |_| {
+                const plan = try next.book.planClaimWithCredit(self.policy, permit, now, ttl, credit);
+                const expected = if (plan) |selection| selection.lease else null;
+                if (expected != null or now != next.book.last_tick) {
+                    const seq = std.math.add(u64, next.seq, 1) catch return error.LogSequence;
+                    const frame = try l.encode(seq, next.last_hash, now, self.policy, .{ .claim = .{ .permit = permit, .ttl = ttl, .expected = expected } });
+                    next = try next.applied(self.a, self.policy, &frame);
+                    @memcpy(frames[used..][0..l.record_bytes], &frame);
+                    used += l.record_bytes;
+                }
+                if (expected) |lease| {
+                    result.leases[result.len] = lease;
+                    result.len += 1;
+                } else break; // Further identical no-work polls cannot change state.
+            }
+            if (used != 0) try self.commitFrames(next, frames[0..used]);
+            return result;
+        }
+        /// Same credit authority and exact primitive for a one-claim adapter.
+        pub fn claimWithCredit(self: *Self, permit: w.LocalPermit, now: u64, ttl: u64, credit: w.ClaimCredit) !?w.Lease {
+            const result = try self.claimBatchWithCredit(permit, now, ttl, 1, credit);
+            return result.leases[0];
         }
         pub fn claim(self: *Self, permit: w.LocalPermit, now: u64, ttl: u64) !?w.Lease {
             try self.ensureHealthy();

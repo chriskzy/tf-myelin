@@ -404,3 +404,46 @@ test "cheap claim rejection preserves expiry, policy, order and error precedence
     missing.env = ids.id(99);
     try t.expectEqual(@as(?w.Book(4).ClaimPlan, null), try book.planClaim(tight, missing, 11, 10));
 }
+
+
+test "one producer credit authority counts old claims across env/model and exact expiry" {
+    const policy: w.Policy = .{ .enabled = true };
+    var book: w.Book(4) = .{};
+    var old = work();
+    old.env = ids.id(81);
+    old.model = ids.id(82);
+    old.receipt_bytes = 120;
+    _ = try book.add(old, policy);
+    var ordinary = work();
+    ordinary.receipt_bytes = 90;
+    const expected = try book.add(ordinary, policy);
+    var cheaper = work();
+    cheaper.seed = 2;
+    cheaper.receipt_bytes = 20;
+    _ = try book.add(cheaper, policy);
+    var other = permit(5);
+    other.env = old.env;
+    other.local_model = old.model;
+    const legacy = (try book.claim(policy, other, 1, 10)).?;
+    const credit: w.ClaimCredit = .{ .max_live = 2, .max_receipt_bytes = 200 };
+    const before = try w.checkpoint(4, &book, t.allocator);
+    defer t.allocator.free(before);
+    try t.expectEqual(w.CreditUse{ .live = 1, .receipt_bytes = 120 }, try book.liveClaimCredit(permit(5).peer, 10));
+    try t.expectEqual(w.CreditUse{}, try book.liveClaimCredit(permit(6).peer, 10));
+    // A later cheaper work must NOT be chosen by a budget adapter.
+    try t.expectError(error.ClaimCreditExhausted, book.planClaimWithCredit(policy, permit(5), 10, 20, credit));
+    try t.expectError(error.ClaimCreditExhausted, book.planClaimWithCredit(policy, permit(5), 10, 20, .{ .max_live = 1, .max_receipt_bytes = 500 }));
+    try t.expectError(error.ClockRewind, book.planClaimWithCredit(policy, permit(5), 0, 20, credit));
+    try t.expectError(error.InvalidClaimCredit, book.planClaimWithCredit(policy, permit(5), 10, 20, .{ .max_live = 0, .max_receipt_bytes = 200 }));
+    try t.expectEqual(expected, (try book.planClaimWithCredit(policy, permit(6), 10, 20, credit)).?.lease.task);
+    const after = try w.checkpoint(4, &book, t.allocator);
+    defer t.allocator.free(after);
+    try t.expectEqualSlices(u8, before, after);
+    try t.expectEqual(w.CreditUse{}, try book.liveClaimCredit(permit(5).peer, legacy.expires));
+    const plan = (try book.planClaimWithCredit(policy, permit(5), legacy.expires, 20, credit)).?;
+    try t.expectEqual(expected, plan.lease.task);
+    try t.expectEqual(plan.lease, (try book.claim(policy, permit(5), legacy.expires, 20)).?);
+    try t.expectEqual(w.CreditUse{ .live = 1, .receipt_bytes = 90 }, try book.liveClaimCredit(permit(5).peer, legacy.expires));
+    _ = try book.submit(plan.lease, .{ .artifact = ids.id(7), .evidence = ids.id(9) }, legacy.expires + 1);
+    try t.expectEqual(w.CreditUse{}, try book.liveClaimCredit(permit(5).peer, legacy.expires + 1));
+}

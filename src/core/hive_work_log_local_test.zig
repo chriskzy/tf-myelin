@@ -319,3 +319,64 @@ test "read-only claim and duplicate preflight preserve exact durable tick and by
     try t.expectError(error.ClockRewind, log.submit(lease, result, 12));
     try t.expectEqual(@as(u64, 13), log.state.book.last_tick);
 }
+
+
+test "bounded producer batch shares live credit and produces ordinary exact log frames" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const queue: w.Digest = @splat(17);
+    var serial = try s.LocalLog(4).createBound(a, t.io, tmp.dir, "serial-credit.bin", policy, queue);
+    defer serial.close();
+    var batch = try s.LocalLog(4).createBound(a, t.io, tmp.dir, "batch-credit.bin", policy, queue);
+    defer batch.close();
+    for (0..4) |i| {
+        var item = work0;
+        item.seed = i + 1;
+        _ = try serial.add(item);
+        _ = try batch.add(item);
+    }
+    const p = permit(@splat(5));
+    // Ordinary legacy lease precedes the opt-in credit mode.
+    try t.expectEqual(try serial.claim(p, 1, 10), try batch.claim(p, 1, 10));
+    const before_seq = batch.state.seq;
+    const before_hash = batch.state.last_hash;
+    const before_size = (try batch.file.stat(t.io)).size;
+    const limit: w.ClaimCredit = .{ .max_live = 3, .max_receipt_bytes = 3 * work0.receipt_bytes };
+    try t.expectError(error.InvalidClaimBatch, batch.claimBatchWithCredit(p, 2, 10, 0, limit));
+    try t.expectError(error.InvalidClaimBatch, batch.claimBatchWithCredit(p, 2, 10, s.max_claim_batch + 1, limit));
+    // The first two scratch claims fit, the third does not. No prefix ACK/write.
+    try t.expectError(error.ClaimCreditExhausted, batch.claimBatchWithCredit(p, 2, 10, 3, limit));
+    try t.expectEqual(before_seq, batch.state.seq);
+    try t.expectEqual(before_hash, batch.state.last_hash);
+    try t.expectEqual(before_size, (try batch.file.stat(t.io)).size);
+    try expectBook(&batch.state.book, &serial.state.book);
+    const pair = try batch.claimBatchWithCredit(p, 2, 10, 2, limit);
+    try t.expectEqual(@as(usize, 2), pair.len);
+    for (pair.leases[0..2]) |lease| try t.expectEqual(lease, try serial.claim(p, 2, 10));
+    try t.expectEqual(@as(?w.Lease, null), pair.leases[2]);
+    try t.expectError(error.ClaimCreditExhausted, batch.claimWithCredit(p, 2, 10, limit));
+    try t.expectError(error.ClaimCreditExhausted, serial.claimWithCredit(p, 2, 10, limit));
+    // Use a different worker for the last available lease; no-work at same
+    // tick returns exactly the same null/no added bytes as serial polling.
+    const other = permit(@splat(6));
+    const tail = try batch.claimBatchWithCredit(other, 2, 10, 4, limit);
+    try t.expectEqual(@as(usize, 1), tail.len);
+    try t.expectEqual(tail.leases[0], try serial.claim(other, 2, 10));
+    for (0..3) |_| try t.expectEqual(@as(?w.Lease, null), try serial.claim(other, 2, 10));
+    const empty = try batch.claimBatchWithCredit(other, 3, 10, 2, limit);
+    try t.expectEqual(@as(usize, 0), empty.len);
+    for (0..2) |_| try t.expectEqual(@as(?w.Lease, null), try serial.claim(other, 3, 10));
+    try t.expectEqual(serial.state.seq, batch.state.seq);
+    try t.expectEqual(serial.state.last_hash, batch.state.last_hash);
+    try expectBook(&batch.state.book, &serial.state.book);
+    const n = (try batch.file.stat(t.io)).size;
+    try t.expectEqual(n, (try serial.file.stat(t.io)).size);
+    const actual = try a.alloc(u8, @intCast(n));
+    defer a.free(actual);
+    const expected = try a.alloc(u8, @intCast(n));
+    defer a.free(expected);
+    try t.expectEqual(n, @as(u64, @intCast(try batch.file.readPositionalAll(t.io, actual, 0))));
+    try t.expectEqual(n, @as(u64, @intCast(try serial.file.readPositionalAll(t.io, expected, 0))));
+    try t.expectEqualSlices(u8, expected, actual);
+}

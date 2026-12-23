@@ -90,6 +90,12 @@ pub const LocalPermit = struct {
         return p.ready(policy) and p.matches(w);
     }
 };
+/// Trusted local aggregate producer limits; not a peer-signed budget or a
+/// persisted/replayed policy change. Every versioned claim adapter that opts
+/// into this authority must use the same limits and serialized queue owner.
+/// This primitive does not reserve physical worker resources or validator credit.
+pub const ClaimCredit = struct { max_live: u16, max_receipt_bytes: u64 };
+pub const CreditUse = struct { live: u16 = 0, receipt_bytes: u64 = 0 };
 pub const Lease = struct { task: Digest, peer: Digest, epoch: u64, expires: u64 };
 pub const Result = struct { artifact: Digest, evidence: Digest };
 pub const Recorded = struct { lease: Lease, result: Result };
@@ -186,6 +192,32 @@ pub fn Book(comptime capacity: usize) type {
                 return .{ .index = index, .lease = .{ .task = r.key, .peer = permit.peer, .epoch = epoch, .expires = expires } };
             }
             return null;
+        }
+        /// Scan all unexpired claims owned by this exact worker, including
+        /// legacy claims and unlike model/environment pairs. Submitted or
+        /// expired leases do not reserve producer queue credit. This is
+        /// logical queue credit, not worker ACK-held physical resources.
+        pub fn liveClaimCredit(self: *const Self, peer: Digest, now: u64) !CreditUse {
+            if (now < self.last_tick) return error.ClockRewind;
+            var use: CreditUse = .{};
+            for (self.records[0..self.len]) |*record| {
+                if (record.status != .leased or now >= record.expires or !std.mem.eql(u8, &record.peer, &peer)) continue;
+                use.live = std.math.add(u16, use.live, 1) catch return error.ClaimCreditOverflow;
+                use.receipt_bytes = std.math.add(u64, use.receipt_bytes, record.work.receipt_bytes) catch return error.ClaimCreditOverflow;
+            }
+            return use;
+        }
+        /// Select exactly the ordinary FIFO claim, never skip unaffordable
+        /// work or report a credit refusal as empty. No state changes here;
+        /// durable callers must reapply this preflight on their scratch replay
+        /// for each claim in the same batch before acknowledging any work.
+        pub fn planClaimWithCredit(self: *const Self, policy: Policy, permit: LocalPermit, now: u64, ttl: u64, limit: ClaimCredit) !?ClaimPlan {
+            if (limit.max_live == 0 or limit.max_receipt_bytes == 0) return error.InvalidClaimCredit;
+            const plan = (try self.planClaim(policy, permit, now, ttl)) orelse return null;
+            const use = try self.liveClaimCredit(permit.peer, now);
+            if (use.live >= limit.max_live or use.receipt_bytes > limit.max_receipt_bytes) return error.ClaimCreditExhausted;
+            if (self.records[plan.index].work.receipt_bytes > limit.max_receipt_bytes - use.receipt_bytes) return error.ClaimCreditExhausted;
+            return plan;
         }
         pub fn claim(self: *Self, policy: Policy, permit: LocalPermit, now: u64, ttl: u64) !?Lease {
             try self.advance(now);
