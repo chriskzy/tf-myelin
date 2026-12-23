@@ -59,6 +59,40 @@ pub fn signPull(p: Pull, pair: crypto.MLDSA65.KeyPair) ![envelope_bytes]u8 {
     return encoded ++ try crypto.decodeBase64Url(crypto.sig_bytes, &signature);
 }
 
+// The signed count is part of a distinct v2 domain/version. A v1 signature
+// or a locally supplied count can never authorize additional work.
+const batch_domain = "myelin.hive.pull.v2\x00";
+pub const batch_payload_bytes = payload_bytes + 1;
+pub const batch_envelope_bytes = batch_payload_bytes + crypto.sig_bytes;
+pub const BatchPull = struct {
+    pull: Pull,
+    count: u8,
+    pub fn encode(p: BatchPull) [batch_payload_bytes]u8 {
+        var b = p.pull.encode() ++ [1]u8{p.count};
+        b[0] = 2;
+        return b;
+    }
+    pub fn decode(b: []const u8) !BatchPull {
+        if (b.len != batch_payload_bytes) return error.InvalidPullLength;
+        if (b[0] != 2) return error.InvalidPullVersion;
+        if (b[payload_bytes] == 0 or b[payload_bytes] > log_storage.max_claim_batch) return error.InvalidClaimBatch;
+        var original = b[0..payload_bytes].*;
+        original[0] = 1;
+        return .{ .pull = try Pull.decode(&original), .count = b[payload_bytes] };
+    }
+};
+fn batchSigning(p: BatchPull) [batch_domain.len + batch_payload_bytes]u8 {
+    return batch_domain.* ++ p.encode();
+}
+pub fn signBatchPull(p: BatchPull, pair: crypto.MLDSA65.KeyPair) ![batch_envelope_bytes]u8 {
+    if (!same(p.pull.peer, crypto.keyIdFromPublicKey(pair.public_key))) return error.WrongWorker;
+    const encoded = p.encode();
+    _ = try BatchPull.decode(&encoded);
+    const signature = try crypto.sign(pair, &batchSigning(p));
+    return encoded ++ try crypto.decodeBase64Url(crypto.sig_bytes, &signature);
+}
+pub const AcceptedBatch = struct { request: BatchPull, claimed: log_storage.ClaimBatch };
+
 fn pinFor(workers: []const r.Worker, id: w.Digest) !r.Worker {
     var found: ?r.Worker = null;
     for (workers) |pin| {
@@ -145,20 +179,37 @@ pub fn Challenges(comptime capacity: usize) type {
         /// A trusted owner binds this logical queue and challenge issuer in its
         /// local manifest; no network participant can choose the storage handle.
         pub fn claimLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
+            return self.claimLogWithCredit(work_capacity, local, permit, workers, envelope, now, null);
+        }
+        pub fn claimLogWithCredit(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64, credit: ?w.ClaimCredit) !?w.Lease {
             try local.requireQueue(self.coordinator);
             const ttl = try self.consume(local.policy, permit, workers, envelope, now);
             // Every signed assignment must also fit a compact independent
             // validator receipt; an unreviewable job is refused before a lease.
             try local.state.book.requireReceiptFloor(local.policy, permit, @max(log_receipt.envelope_bytes, quorum.envelope_bytes));
-            return local.claim(permit, now, ttl);
+            return if (credit) |limit| local.claimWithCredit(permit, now, ttl, limit) else local.claim(permit, now, ttl);
+        }
+        /// Trusted owner adapter must commit its manifest before exposing the
+        /// result. One shared challenge book for both wire versions.
+        pub fn claimBatchLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64, credit: w.ClaimCredit) !AcceptedBatch {
+            try local.requireQueue(self.coordinator);
+            const request = try self.consumeVersioned(true, local.policy, permit, workers, envelope, now);
+            try local.state.book.requireReceiptFloor(local.policy, permit, @max(log_receipt.envelope_bytes, quorum.envelope_bytes));
+            const claimed = try local.claimBatchWithCredit(permit, now, request.pull.ttl, request.count, credit);
+            return .{ .request = request, .claimed = claimed };
         }
         fn consume(self: *Self, policy: w.Policy, permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !u64 {
+            return (try self.consumeVersioned(false, policy, permit, workers, envelope, now)).pull.ttl;
+        }
+        fn consumeVersioned(self: *Self, comptime batch: bool, policy: w.Policy, permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !BatchPull {
             if (!policy.enabled or same(self.coordinator, zero) or !permit.consent or permit.foreground_busy or !permit.thermal_ok or !permit.memory_fit) return error.NotAllowed;
             if (now < self.last_tick) return error.ClockRewind;
             self.last_tick = now; // even an expired/refused request cannot rewind time
-            if (envelope.len != envelope_bytes) return error.InvalidPullLength;
+            const bytes = if (batch) batch_payload_bytes else payload_bytes;
+            if (envelope.len != bytes + crypto.sig_bytes) return error.InvalidPullLength;
             if (envelope.len > policy.max_receipt_bytes) return error.TransferBudget;
-            const p = try Pull.decode(envelope[0..payload_bytes]);
+            const request: BatchPull = if (batch) try BatchPull.decode(envelope[0..bytes]) else .{ .pull = try Pull.decode(envelope[0..bytes]), .count = 1 };
+            const p = request.pull;
             if (!same(p.coordinator, self.coordinator)) return error.WrongCoordinator;
             if (!same(p.peer, permit.peer) or !same(p.env, permit.env) or !same(p.model, permit.local_model)) return error.WrongLocalPermit;
             if (p.ttl > policy.max_lease_ticks) return error.NotAllowed;
@@ -168,14 +219,14 @@ pub fn Challenges(comptime capacity: usize) type {
                 if (same(c.peer, p.peer) and same(c.nonce, p.nonce) and now < c.expires) slot = i;
             };
             const i = slot orelse return error.StaleChallenge;
-            const raw: *const [crypto.sig_bytes]u8 = envelope[payload_bytes..][0..crypto.sig_bytes];
+            const raw: *const [crypto.sig_bytes]u8 = envelope[bytes..][0..crypto.sig_bytes];
             const sig = crypto.encodeBase64Url(crypto.sig_bytes, raw);
-            try crypto.verify(&pin.public_key, &signingBytes(p), &sig);
+            if (batch) try crypto.verify(&pin.public_key, &batchSigning(request), &sig) else try crypto.verify(&pin.public_key, &signingBytes(p), &sig);
             // Consume before durable claim: a storage failure or no work needs
             // a new challenge, not retransmission under the old authorization.
             self.slots[i] = null;
             self.last_tick = now;
-            return p.ttl;
+            return request;
         }
     };
 }

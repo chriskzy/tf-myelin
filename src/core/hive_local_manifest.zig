@@ -74,6 +74,10 @@ pub const Manifest = struct {
         return out;
     }
 };
+/// Local acknowledgement only, not a signed transport envelope. Includes the
+/// exact authenticated request and exact newly acknowledged manifest head.
+pub const BatchAck = struct { request: h.BatchPull, claimed: s.ClaimBatch, seq: u64, head: Digest };
+
 pub fn Owner(comptime cap: usize) type {
     return struct {
         const Self = @This();
@@ -81,6 +85,9 @@ pub fn Owner(comptime cap: usize) type {
         manifest: Manifest,
         path: []const u8,
         dir: std.Io.Dir,
+        // Trusted owner configuration, disabled by default. On reopen the
+        // caller must explicitly configure again before admitting v2 pulls.
+        producer_credit: ?w.ClaimCredit = null,
 
         fn readExact(self: *const Self) !void {
             const bytes = try j.readPrivateCheckpoint(self.log.a, self.log.io, self.path);
@@ -167,9 +174,24 @@ pub fn Owner(comptime cap: usize) type {
         }
         pub fn claim(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
             try self.healthy();
-            const lease = try challenges.claimLog(cap, &self.log, permit, pins, envelope, now);
+            const lease = try challenges.claimLogWithCredit(cap, &self.log, permit, pins, envelope, now, self.producer_credit);
             try self.commitHead();
             return lease;
+        }
+        /// One trusted configuration for every v1 and v2 claim on this
+        /// serialized owner. Cannot change or disable it on a live handle.
+        pub fn configureProducerCredit(self: *Self, credit: w.ClaimCredit) !void {
+            try self.healthy();
+            if (credit.max_live == 0 or credit.max_receipt_bytes == 0) return error.InvalidClaimCredit;
+            if (self.producer_credit != null) return error.ClaimCreditAlreadyConfigured;
+            self.producer_credit = credit;
+        }
+        pub fn claimBatch(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64) !BatchAck {
+            try self.healthy();
+            const credit = self.producer_credit orelse return error.ClaimCreditNotConfigured;
+            const accepted = try challenges.claimBatchLog(cap, &self.log, permit, pins, envelope, now, credit);
+            try self.commitHead();
+            return .{ .request = accepted.request, .claimed = accepted.claimed, .seq = self.manifest.seq, .head = self.manifest.head };
         }
         pub fn submit(self: *Self, prefix: []const u8, pins: []const r.Worker, envelope: []const u8, now: u64) !w.Submission {
             try self.healthy();

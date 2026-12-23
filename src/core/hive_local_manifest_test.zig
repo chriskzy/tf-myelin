@@ -261,3 +261,139 @@ test "batch acknowledgement has exact restart fence and incomplete manifest refu
     defer alloc.free(stored);
     try t.expectEqual(before, try m.Manifest.decode(stored));
 }
+
+test "opt-in owner v1 and signed v2 count share producer credit and manifest acknowledgement" {
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "credit-manifest.bin" });
+    defer alloc.free(path);
+    const prefix = try std.fs.path.join(alloc, &.{ root, "credit-receipts" });
+    defer alloc.free(prefix);
+    var owner = try m.Owner(6).create(alloc, t.io, tmp.dir, path, "credit-log.bin", policy, queue);
+    var live = true;
+    defer if (live) owner.close();
+    var ids: [6]w.Digest = undefined;
+    for (0..6) |i| {
+        var item = work;
+        item.seed = i + 1;
+        ids[i] = try owner.add(item);
+    }
+    const key = try c.generateDeterministic(@splat(1));
+    const pins = [_]r.Worker{pin(key)};
+    const p = permit(pins[0].id);
+    var challenges = try h.Challenges(1).initForTesting(queue, @splat(48));
+    defer challenges.deinit();
+    const first = try challenges.issue(policy, &pins, p.peer, 1, 10);
+    var request: h.Pull = .{ .coordinator = queue, .nonce = first.nonce, .peer = p.peer, .env = p.env, .model = p.local_model, .ttl = 20 };
+    const legacy = (try owner.claim(1, &challenges, p, &pins, &try h.signPull(request, key), 1)).?;
+    try t.expectEqual(ids[0], legacy.task);
+    const second = try challenges.issue(policy, &pins, p.peer, 2, 10);
+    request.nonce = second.nonce;
+    const triple: h.BatchPull = .{ .pull = request, .count = 3 };
+    const signed_triple = try h.signBatchPull(triple, key);
+    try t.expectEqual(@as(usize, 3479), signed_triple.len);
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatch(1, &challenges, p, &pins, &signed_triple, 2));
+    try owner.configureProducerCredit(.{ .max_live = 3, .max_receipt_bytes = 3 * work.receipt_bytes });
+    try t.expectError(error.ClaimCreditAlreadyConfigured, owner.configureProducerCredit(.{ .max_live = 4, .max_receipt_bytes = 4 * work.receipt_bytes }));
+    var bad = signed_triple;
+    bad[h.payload_bytes] = 2;
+    try t.expectError(error.InvalidSignature, owner.claimBatch(1, &challenges, p, &pins, &bad, 2));
+    bad[h.payload_bytes] = 0;
+    try t.expectError(error.InvalidClaimBatch, owner.claimBatch(1, &challenges, p, &pins, &bad, 2));
+    bad[h.payload_bytes] = 9;
+    try t.expectError(error.InvalidClaimBatch, owner.claimBatch(1, &challenges, p, &pins, &bad, 2));
+    try t.expectError(error.InvalidPullLength, owner.claim(1, &challenges, p, &pins, &signed_triple, 2));
+    try t.expectError(error.InvalidPullLength, owner.claimBatch(1, &challenges, p, &pins, &try h.signPull(request, key), 2));
+    var denied = p;
+    denied.foreground_busy = true;
+    try t.expectError(error.NotAllowed, owner.claimBatch(1, &challenges, denied, &pins, &signed_triple, 2));
+    const before = owner.manifest;
+    const before_size = (try owner.log.file.stat(t.io)).size;
+    // The old v1 outstanding lease counts: third scratch grant fails whole prefix.
+    try t.expectError(error.ClaimCreditExhausted, owner.claimBatch(1, &challenges, p, &pins, &signed_triple, 2));
+    try t.expectEqual(before, owner.manifest);
+    try t.expectEqual(before_size, (try owner.log.file.stat(t.io)).size);
+    try t.expectError(error.StaleChallenge, owner.claimBatch(1, &challenges, p, &pins, &signed_triple, 2));
+    try t.expectError(error.StaleChallenge, owner.claim(1, &challenges, p, &pins, &try h.signPull(request, key), 2));
+    const third = try challenges.issue(policy, &pins, p.peer, 3, 10);
+    request.nonce = third.nonce;
+    const pair: h.BatchPull = .{ .pull = request, .count = 2 };
+    const signed_pair = try h.signBatchPull(pair, key);
+    const ack = try owner.claimBatch(1, &challenges, p, &pins, &signed_pair, 3);
+    try t.expectEqual(pair, ack.request);
+    try t.expectEqual(@as(usize, 2), ack.claimed.len);
+    try t.expectEqual(ids[1], ack.claimed.leases[0].?.task);
+    try t.expectEqual(ids[2], ack.claimed.leases[1].?.task);
+    try t.expectEqual(@as(?w.Lease, null), ack.claimed.leases[2]);
+    try t.expectEqual(before.seq + 2, ack.seq);
+    try t.expectEqual(ack.head, owner.manifest.head);
+    const observed = try j.readPrivateCheckpoint(alloc, t.io, path);
+    defer alloc.free(observed);
+    try t.expectEqual(owner.manifest, try m.Manifest.decode(observed));
+    try t.expectError(error.StaleChallenge, owner.claimBatch(1, &challenges, p, &pins, &signed_pair, 3));
+    const fourth = try challenges.issue(policy, &pins, p.peer, 4, 10);
+    request.nonce = fourth.nonce;
+    const one = try h.signPull(request, key);
+    // v1 after v2 uses the exact same active grant authority, no bypass.
+    try t.expectError(error.ClaimCreditExhausted, owner.claim(1, &challenges, p, &pins, &one, 4));
+    try t.expectError(error.StaleChallenge, owner.claim(1, &challenges, p, &pins, &one, 4));
+    try t.expectError(error.StaleChallenge, owner.claimBatch(1, &challenges, p, &pins, &try h.signBatchPull(.{ .pull = request, .count = 1 }, key), 4));
+    const result = try a.sign(.{ .queue = queue, .inner = .{ .lease = legacy, .result = .{ .artifact = @splat(8), .evidence = @splat(9) } } }, key);
+    try t.expectEqual(w.Submission.recorded_unverified, try owner.submit(prefix, &pins, &result, 5));
+    const fifth = try challenges.issue(policy, &pins, p.peer, 5, 10);
+    request.nonce = fifth.nonce;
+    const next = (try owner.claim(1, &challenges, p, &pins, &try h.signPull(request, key), 5)).?;
+    try t.expectEqual(ids[3], next.task);
+    const prior = owner.manifest;
+    owner.close();
+    live = false;
+    owner = try m.Owner(6).open(alloc, t.io, tmp.dir, path, policy, queue, prior.seq, 5, prior.head);
+    live = true;
+    try t.expectEqual(prior.seq + 1, owner.manifest.seq);
+    try t.expect(owner.producer_credit == null);
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatch(1, &challenges, p, &pins, &signed_pair, 5));
+    try owner.configureProducerCredit(.{ .max_live = 3, .max_receipt_bytes = 3 * work.receipt_bytes });
+    try t.expectEqual(w.CreditUse{}, try owner.log.state.book.liveClaimCredit(p.peer, 5));
+}
+
+test "synced producer batch without owner manifest acknowledgement refuses old trusted head" {
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "crash-credit-manifest.bin" });
+    defer alloc.free(path);
+    var owner = try m.Owner(2).create(alloc, t.io, tmp.dir, path, "crash-credit-log.bin", policy, queue);
+    var live = true;
+    defer if (live) owner.close();
+    var other = work;
+    other.seed = 2;
+    _ = try owner.add(work);
+    _ = try owner.add(other);
+    const credit: w.ClaimCredit = .{ .max_live = 2, .max_receipt_bytes = 2 * work.receipt_bytes };
+    try owner.configureProducerCredit(credit);
+    const key = try c.generateDeterministic(@splat(1));
+    const pins = [_]r.Worker{pin(key)};
+    const p = permit(pins[0].id);
+    var challenges = try h.Challenges(1).initForTesting(queue, @splat(49));
+    defer challenges.deinit();
+    const ch = try challenges.issue(policy, &pins, p.peer, 1, 10);
+    const request: h.BatchPull = .{ .pull = .{ .coordinator = queue, .nonce = ch.nonce, .peer = p.peer, .env = p.env, .model = p.local_model, .ttl = 20 }, .count = 2 };
+    const signed = try h.signBatchPull(request, key);
+    const old = owner.manifest;
+    // Simulate interruption precisely between synced batch frames and owner
+    // manifest acknowledgement. No Owner.BatchAck is ever produced.
+    const synced = try challenges.claimBatchLog(2, &owner.log, p, &pins, &signed, 1, credit);
+    try t.expectEqual(@as(usize, 2), synced.claimed.len);
+    try t.expectEqual(old.seq + 2, owner.log.state.seq);
+    try t.expectEqual(old, owner.manifest);
+    try t.expectError(error.ManifestHeadMismatch, owner.claimBatch(1, &challenges, p, &pins, &signed, 1));
+    try t.expect(owner.log.poisoned);
+    owner.close();
+    live = false;
+    try t.expectError(error.LogHeadMismatch, m.Owner(2).open(alloc, t.io, tmp.dir, path, policy, queue, old.seq, old.tick, old.head));
+}
