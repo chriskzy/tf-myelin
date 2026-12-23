@@ -91,8 +91,8 @@ pub const LocalPermit = struct {
     }
 };
 /// Trusted local aggregate producer limits; not a peer-signed budget or a
-/// persisted/replayed policy change. Every versioned claim adapter that opts
-/// into this authority must use the same limits and serialized queue owner.
+/// persisted/replayed policy change. Both signed owner claim versions use
+/// the same limits and serialized queue owner; configuration is mandatory.
 /// This primitive does not reserve physical worker resources or validator credit.
 pub const ClaimCredit = struct { max_live: u16, max_receipt_bytes: u64 };
 pub const CreditUse = struct { live: u16 = 0, receipt_bytes: u64 = 0 };

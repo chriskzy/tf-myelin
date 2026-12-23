@@ -63,6 +63,9 @@ fn run(comptime cap: usize) !void {
         try j.writePrivateCheckpoint(t.io, manifest_path, &manifest.encode());
         var new = try m.Owner(cap).open(alloc, t.io, tmp.dir, manifest_path, policy, queue, state.seq, 0, state.last_hash);
         defer new.close();
+        // One live assignment is sufficient for the matched claim/submit
+        // loop. Configuration is setup, never included in its timed arm.
+        try new.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work0.receipt_bytes });
         var challenges = [2]h.Challenges(1){
             try h.Challenges(1).initForTesting(queue, @splat(20)),
             try h.Challenges(1).initForTesting(queue, @splat(21)),
