@@ -370,3 +370,37 @@ test "all 4096 bucket sequences preserve exact digest identity and ordering" {
         }
     }
 }
+
+test "cheap claim rejection preserves expiry, policy, order and error precedence" {
+    const policy: w.Policy = .{ .enabled = true };
+    var book: w.Book(4) = .{};
+    var other = work();
+    other.model = ids.id(8);
+    _ = try book.add(other, policy);
+    var expensive = work();
+    expensive.receipt_bytes = 1024;
+    _ = try book.add(expensive, policy);
+    var cheap = work();
+    cheap.seed = 9;
+    const key = try book.add(cheap, policy);
+    var tight = policy;
+    tight.max_receipt_bytes = 128;
+    const good = permit(5);
+    var denied = good;
+    denied.consent = false;
+    try t.expectEqual(@as(?w.Book(4).ClaimPlan, null), try book.planClaim(tight, denied, 1, 10));
+    try t.expectError(error.ClockOverflow, book.planClaim(tight, denied, std.math.maxInt(u64), 1));
+    try t.expectError(error.NotAllowed, book.planClaim(tight, denied, 1, 0));
+    try t.expectError(error.TransferBudget, book.requireReceiptFloor(tight, denied, 129));
+    try book.requireReceiptFloor(tight, denied, 128);
+    try t.expectError(error.TransferBudget, book.requireReceiptFloor(tight, good, 65));
+    try book.requireReceiptFloor(tight, good, 64);
+    const lease = (try book.claim(tight, good, 1, 10)).?;
+    try t.expectEqual(key, lease.task);
+    try t.expectEqual(@as(?w.Book(4).ClaimPlan, null), try book.planClaim(tight, good, 10, 10));
+    try t.expectEqual(key, (try book.planClaim(tight, good, 11, 10)).?.lease.task);
+    try t.expectError(error.ClockRewind, book.planClaim(tight, denied, 0, 10));
+    var missing = good;
+    missing.env = ids.id(99);
+    try t.expectEqual(@as(?w.Book(4).ClaimPlan, null), try book.planClaim(tight, missing, 11, 10));
+}
