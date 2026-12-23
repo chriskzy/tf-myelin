@@ -10,11 +10,12 @@ const l = @import("hive_work_log.zig");
 const s = @import("hive_work_log_local.zig");
 const d = @import("hive_work_durable.zig");
 const a = @import("hive_authenticated_log.zig");
+const q = @import("hive_result_quorum.zig");
 const j = @import("hive_journal.zig");
 const t = std.testing;
 const policy: w.Policy = .{ .enabled = true };
 const queue: w.Digest = @splat(8);
-const work0: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = a.envelope_bytes };
+const work0: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = q.envelope_bytes };
 const result: w.Result = .{ .artifact = @splat(11), .evidence = @splat(12) };
 fn nanos() i96 {
     return std.Io.Clock.awake.now(t.io).toNanoseconds();

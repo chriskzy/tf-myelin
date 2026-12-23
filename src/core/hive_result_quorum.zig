@@ -7,6 +7,8 @@ const crypto = @import("hive_crypto.zig");
 const receipt = @import("hive_result_receipt.zig");
 const durable = @import("hive_work_durable.zig");
 const journal = @import("hive_journal.zig");
+const log_storage = @import("hive_work_log_local.zig");
+const log_receipt = @import("hive_authenticated_log.zig");
 const Digest = w.Digest;
 const zero: Digest = @splat(0);
 const domain = "myelin.hive.independent-validation.v2\x00";
@@ -104,6 +106,29 @@ pub fn planFromLocal(comptime capacity: usize, local: *const durable.Local(capac
     return .{ .work = work, .artifact = expected_artifact, .expected_output = expected_output, .producer_id = producer.worker.id, .producer_receipt = producerCommitment(signed), .required_domains = required_domains };
 }
 
+/// Equivalent trusted plan boundary for the authenticated event log. Its
+/// producer commitment additionally binds the logical queue, so otherwise
+/// identical leases in distinct queues cannot share validator evidence.
+pub fn planFromLog(comptime capacity: usize, local: *const log_storage.LocalLog(capacity), queue: Digest, prefix: []const u8, validators: []const Validator, task: Digest, expected_artifact: Digest, expected_output: Digest, required_domains: u8) !Plan {
+    try local.ensureHealthy();
+    if (!local.policy.enabled) return error.NotAllowed;
+    if (same(queue, zero) or same(expected_artifact, zero) or same(expected_output, zero) or required_domains < 2 or required_domains > 64) return error.InvalidPlan;
+    const work = local.state.book.lookupWork(task) orelse return error.UnknownTask;
+    if (envelope_bytes > work.receipt_bytes or envelope_bytes > local.policy.max_receipt_bytes) return error.TransferBudget;
+    const recorded = local.state.book.lookupRecorded(task) orelse return error.NotSubmitted;
+    if (!same(recorded.result.artifact, expected_artifact)) return error.WrongEvidence;
+    const producer = try pinned(validators, recorded.lease.peer);
+    if (!same(producer.env, work.env)) return error.WrongEvidence;
+    const path = try log_receipt.retainedPath(local.a, prefix, queue, recorded.lease);
+    defer local.a.free(path);
+    const envelope = try journal.readPrivateCheckpoint(local.a, local.io, path);
+    defer local.a.free(envelope);
+    const signed = try log_receipt.admit(queue, work, local.policy, &.{producer.worker}, envelope);
+    const expected: log_receipt.Receipt = .{ .queue = queue, .inner = .{ .lease = recorded.lease, .result = recorded.result } };
+    if (!std.mem.eql(u8, &signed.encode(), &expected.encode())) return error.WrongEvidence;
+    return .{ .work = work, .artifact = expected_artifact, .expected_output = expected_output, .producer_id = producer.worker.id, .producer_receipt = logProducerCommitment(signed), .required_domains = required_domains };
+}
+
 pub const Verdict = enum { waiting, qualified_for_review, quarantined };
 pub const Quorum = struct { verdict: Verdict, distinct_domains: usize, valid_receipts: usize, transcript: Digest };
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -113,6 +138,14 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub fn producerCommitment(r: receipt.Receipt) Digest {
     var h = Sha256.init(.{});
     h.update("myelin.hive.producer-receipt.v1\x00");
+    h.update(&r.encode());
+    return h.finalResult();
+}
+/// A distinct authenticated identity from v1, including the queue-bound
+/// receipt bytes, while retaining the same compact validator envelope layout.
+pub fn logProducerCommitment(r: log_receipt.Receipt) Digest {
+    var h = Sha256.init(.{});
+    h.update("myelin.hive.producer-log-receipt.v2\x00");
     h.update(&r.encode());
     return h.finalResult();
 }
