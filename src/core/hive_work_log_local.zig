@@ -41,6 +41,12 @@ fn permissions() Io.File.Permissions {
     if (comptime builtin.os.tag == .windows) return .default_file;
     return Io.File.Permissions.fromMode(0o600);
 }
+pub const max_batch_add = 64;
+pub const BatchAdd = struct {
+    keys: [max_batch_add]w.Digest = @splat(@splat(0)),
+    len: usize = 0,
+};
+
 pub fn LocalLog(comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -209,6 +215,9 @@ pub fn LocalLog(comptime capacity: usize) type {
             const seq = std.math.add(u64, self.state.seq, 1) catch return error.LogSequence;
             const frame = try l.encode(seq, self.state.last_hash, now, self.policy, event);
             const next = try self.state.applied(self.a, self.policy, &frame);
+            try self.commitFrames(next, &frame);
+        }
+        fn commitFrames(self: *Self, next: l.Replay(capacity), frames: []const u8) !void {
             const st = self.file.stat(self.io) catch |err| {
                 self.poisoned = true;
                 return err;
@@ -220,7 +229,7 @@ pub fn LocalLog(comptime capacity: usize) type {
             }
             // A failed write or sync can leave a partial or unacknowledged
             // complete frame. Stop this handle; never retry at the old offset.
-            self.file.writePositionalAll(self.io, &frame, offset) catch |err| {
+            self.file.writePositionalAll(self.io, frames, offset) catch |err| {
                 self.poisoned = true;
                 return err;
             };
@@ -236,6 +245,35 @@ pub fn LocalLog(comptime capacity: usize) type {
             const key = try proposed.add(work, self.policy);
             if (proposed.len != self.state.book.len) try self.append(0, .{ .add = work });
             return key;
+        }
+        /// Validate the complete bounded batch in scratch state before writing.
+        /// Exact ordinary frames remain independently replayable, but only the
+        /// complete successful batch is acknowledged by the caller.
+        pub fn addBatch(self: *Self, works: []const w.Work) !BatchAdd {
+            try self.ensureHealthy();
+            if (works.len > max_batch_add) return error.BatchTooLarge;
+            if (self.queue_id) |id| self.requireQueue(id) catch |err| {
+                self.poisoned = true;
+                return err;
+            };
+            var result: BatchAdd = .{ .len = works.len };
+            if (works.len == 0) return result;
+            const frames = try self.a.alloc(u8, works.len * l.record_bytes);
+            defer self.a.free(frames);
+            var next = self.state;
+            var used: usize = 0;
+            for (works, 0..) |work, i| {
+                var proposed = next.book;
+                result.keys[i] = try proposed.add(work, self.policy);
+                if (proposed.len == next.book.len) continue;
+                const seq = std.math.add(u64, next.seq, 1) catch return error.LogSequence;
+                const frame = try l.encode(seq, next.last_hash, 0, self.policy, .{ .add = work });
+                next = try next.applied(self.a, self.policy, &frame);
+                @memcpy(frames[used..][0..l.record_bytes], &frame);
+                used += l.record_bytes;
+            }
+            if (used != 0) try self.commitFrames(next, frames[0..used]);
+            return result;
         }
         pub fn claim(self: *Self, permit: w.LocalPermit, now: u64, ttl: u64) !?w.Lease {
             try self.ensureHealthy();
