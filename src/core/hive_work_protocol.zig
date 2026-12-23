@@ -147,21 +147,31 @@ pub fn Book(comptime capacity: usize) type {
                 if (permit.allows(record.work, policy) and record.work.receipt_bytes < minimum) return error.TransferBudget;
             }
         }
-        pub fn claim(self: *Self, policy: Policy, permit: LocalPermit, now: u64, ttl: u64) !?Lease {
-            try self.advance(now);
+        pub const ClaimPlan = struct { index: usize, lease: Lease };
+        /// Read-only selection on exact current state. The applying operation
+        /// still owns tick advancement and the single durable transition.
+        pub fn planClaim(self: *const Self, policy: Policy, permit: LocalPermit, now: u64, ttl: u64) !?ClaimPlan {
+            if (now < self.last_tick) return error.ClockRewind;
             if (!policy.enabled or ttl == 0 or ttl > policy.max_lease_ticks) return error.NotAllowed;
             const expires = std.math.add(u64, now, ttl) catch return error.ClockOverflow;
-            for (self.records[0..self.len]) |*r| {
+            for (self.records[0..self.len], 0..) |*r, index| {
                 if (r.status == .submitted or (r.status == .leased and now < r.expires)) continue;
                 r.work.validate(policy) catch continue;
                 if (!permit.allows(r.work, policy)) continue;
-                r.epoch = std.math.add(u64, r.epoch, 1) catch return error.EpochOverflow;
-                r.peer = permit.peer;
-                r.expires = expires;
-                r.status = .leased;
-                return .{ .task = r.key, .peer = r.peer, .epoch = r.epoch, .expires = expires };
+                const epoch = std.math.add(u64, r.epoch, 1) catch return error.EpochOverflow;
+                return .{ .index = index, .lease = .{ .task = r.key, .peer = permit.peer, .epoch = epoch, .expires = expires } };
             }
             return null;
+        }
+        pub fn claim(self: *Self, policy: Policy, permit: LocalPermit, now: u64, ttl: u64) !?Lease {
+            try self.advance(now);
+            const plan = (try self.planClaim(policy, permit, now, ttl)) orelse return null;
+            const r = &self.records[plan.index];
+            r.epoch = plan.lease.epoch;
+            r.peer = plan.lease.peer;
+            r.expires = plan.lease.expires;
+            r.status = .leased;
+            return plan.lease;
         }
         /// Trusted coordinator lookup for the signed-receipt gate; never exposed over transport.
         pub fn lookupWork(self: *const Self, key: Digest) ?Work {
@@ -178,20 +188,32 @@ pub fn Book(comptime capacity: usize) type {
             }
             return null;
         }
+        pub const SubmitPlan = struct { index: usize, submission: Submission };
+        pub fn planSubmit(self: *const Self, lease: Lease, result: Result, now: u64) !SubmitPlan {
+            if (now < self.last_tick) return error.ClockRewind;
+            for (self.records[0..self.len], 0..) |*r, index| {
+                if (!std.mem.eql(u8, &r.key, &lease.task)) continue;
+                if (r.epoch != lease.epoch or !std.mem.eql(u8, &r.peer, &lease.peer) or lease.expires != r.expires) return error.StaleLease;
+                if (std.mem.eql(u8, &result.artifact, &zero) or std.mem.eql(u8, &result.evidence, &zero)) return error.MissingIdentity;
+                if (r.status == .submitted) {
+                    const prev = r.result.?;
+                    if (std.mem.eql(u8, &prev.artifact, &result.artifact) and std.mem.eql(u8, &prev.evidence, &result.evidence)) return .{ .index = index, .submission = .duplicate };
+                    return error.ConflictingDuplicate;
+                }
+                if (r.status != .leased or now >= r.expires) return error.StaleLease;
+                return .{ .index = index, .submission = .recorded_unverified };
+            }
+            return error.UnknownTask;
+        }
         pub fn submit(self: *Self, lease: Lease, result: Result, now: u64) !Submission {
             try self.advance(now);
-            const r = self.find(lease.task) orelse return error.UnknownTask;
-            if (r.epoch != lease.epoch or !std.mem.eql(u8, &r.peer, &lease.peer) or lease.expires != r.expires) return error.StaleLease;
-            if (std.mem.eql(u8, &result.artifact, &zero) or std.mem.eql(u8, &result.evidence, &zero)) return error.MissingIdentity;
-            if (r.status == .submitted) {
-                const prev = r.result.?;
-                if (std.mem.eql(u8, &prev.artifact, &result.artifact) and std.mem.eql(u8, &prev.evidence, &result.evidence)) return .duplicate;
-                return error.ConflictingDuplicate;
+            const plan = try self.planSubmit(lease, result, now);
+            if (plan.submission == .recorded_unverified) {
+                const r = &self.records[plan.index];
+                r.result = result;
+                r.status = .submitted;
             }
-            if (r.status != .leased or now >= r.expires) return error.StaleLease;
-            r.result = result;
-            r.status = .submitted;
-            return .recorded_unverified;
+            return plan.submission;
         }
     };
 }

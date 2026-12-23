@@ -276,18 +276,17 @@ pub fn LocalLog(comptime capacity: usize) type {
         }
         pub fn claim(self: *Self, permit: w.LocalPermit, now: u64, ttl: u64) !?w.Lease {
             try self.ensureHealthy();
-            var proposed = self.state.book;
-            const expected = try proposed.claim(self.policy, permit, now, ttl);
+            const plan = try self.state.book.planClaim(self.policy, permit, now, ttl);
+            const expected = if (plan) |selection| selection.lease else null;
             // No-work polls still persist a new observed tick. Identical-tick
             // no-work polls have no state effect and do not grow the log.
-            if (expected != null or proposed.last_tick != self.state.book.last_tick) try self.append(now, .{ .claim = .{ .permit = permit, .ttl = ttl, .expected = expected } });
+            if (expected != null or now != self.state.book.last_tick) try self.append(now, .{ .claim = .{ .permit = permit, .ttl = ttl, .expected = expected } });
             return expected;
         }
         pub fn submit(self: *Self, lease: w.Lease, result: w.Result, now: u64) !w.Submission {
             try self.ensureHealthy();
-            var proposed = self.state.book;
-            const expected = try proposed.submit(lease, result, now);
-            if (expected != .duplicate or proposed.last_tick != self.state.book.last_tick) try self.append(now, .{ .submit = .{ .lease = lease, .result = result, .expected = expected } });
+            const expected = (try self.state.book.planSubmit(lease, result, now)).submission;
+            if (expected != .duplicate or now != self.state.book.last_tick) try self.append(now, .{ .submit = .{ .lease = lease, .result = result, .expected = expected } });
             return expected;
         }
     };

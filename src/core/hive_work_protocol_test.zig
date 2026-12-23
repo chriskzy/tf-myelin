@@ -233,3 +233,33 @@ test "read-only add plan matches exact canonical mutation and error precedence" 
     try t.expectError(error.InvalidShape, book.planAdd(work(), stricter));
     try t.expectEqual(@as(usize, 2), book.len);
 }
+
+test "lease and submission preflight is read-only and preserves exact transition" {
+    const policy: w.Policy = .{ .enabled = true };
+    var book: w.Book(1024) = .{};
+    const key = try book.add(work(), policy);
+    const good = permit(5);
+    const plan = (try book.planClaim(policy, good, 10, 20)).?;
+    try t.expectEqual(@as(u64, 0), book.last_tick);
+    try t.expectEqual(key, plan.lease.task);
+    try t.expectEqual(@as(u64, 1), plan.lease.epoch);
+    try t.expectEqual(@as(u64, 30), plan.lease.expires);
+    try t.expectEqual(plan.lease, (try book.claim(policy, good, 10, 20)).?);
+    try t.expectEqual(@as(?w.Book(1024).ClaimPlan, null), try book.planClaim(policy, good, 11, 20));
+    try t.expectEqual(@as(u64, 10), book.last_tick);
+    const result: w.Result = .{ .artifact = ids.id(8), .evidence = ids.id(9) };
+    try t.expectEqual(w.Submission.recorded_unverified, (try book.planSubmit(plan.lease, result, 12)).submission);
+    try t.expect(book.lookupRecorded(key) == null);
+    try t.expectEqual(@as(u64, 10), book.last_tick);
+    try t.expectEqual(w.Submission.recorded_unverified, try book.submit(plan.lease, result, 12));
+    try t.expectEqual(w.Submission.duplicate, (try book.planSubmit(plan.lease, result, 40)).submission);
+    try t.expectEqual(@as(u64, 12), book.last_tick);
+    try t.expectError(error.ConflictingDuplicate, book.planSubmit(plan.lease, .{ .artifact = ids.id(6), .evidence = ids.id(9) }, 40));
+    try t.expectError(error.ClockRewind, book.planClaim(policy, good, 11, 20));
+    try t.expectError(error.ClockRewind, book.planSubmit(plan.lease, result, 11));
+    try t.expectEqual(@as(u64, 12), book.last_tick);
+    // The public applying methods historically advance observed tick before
+    // validation. Keep that distinct from read-only preflight.
+    try t.expectError(error.NotAllowed, book.claim(policy, good, 50, 0));
+    try t.expectEqual(@as(u64, 50), book.last_tick);
+}
