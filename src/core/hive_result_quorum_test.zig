@@ -9,7 +9,7 @@ fn validator(k: c.MLDSA65.KeyPair, domain: u8) q.Validator {
     return .{ .worker = .{ .id = c.keyIdFromPublicKey(k.public_key), .public_key = c.publicKeyB64(k.public_key) }, .fault_domain = @splat(domain), .env = work.env };
 }
 fn evidence(v: q.Validator) q.Evidence {
-    return .{ .task = work.digest(), .artifact = @splat(5), .validator = v.worker.id, .observed_output = @splat(6), .oracle = work.oracle, .env = work.env, .trials = 10, .elapsed_ns = 1000 };
+    return .{ .task = work.digest(), .artifact = @splat(5), .validator = v.worker.id, .observed_output = @splat(6), .oracle = work.oracle, .env = work.env, .trials = 10, .elapsed_ns = 1000, .producer_receipt = @splat(9) };
 }
 test "distinct approved domains, same-domain and repeat do not count, any mismatch quarantines" {
     const k0 = try c.generateDeterministic(@splat(1));
@@ -18,7 +18,7 @@ test "distinct approved domains, same-domain and repeat do not count, any mismat
     const k3 = try c.generateDeterministic(@splat(4));
     const k4 = try c.generateDeterministic(@splat(5));
     const vs = [_]q.Validator{ validator(k0, 1), validator(k1, 2), validator(k2, 2), validator(k3, 3), validator(k4, 1) };
-    const plan: q.Plan = .{ .work = work, .artifact = @splat(5), .expected_output = @splat(6), .producer_id = vs[0].worker.id };
+    const plan: q.Plan = .{ .work = work, .artifact = @splat(5), .expected_output = @splat(6), .producer_id = vs[0].worker.id, .producer_receipt = @splat(9) };
     const a = try q.encodeSigned(evidence(vs[1]), k1);
     const b = try q.encodeSigned(evidence(vs[2]), k2);
     const good = try q.encodeSigned(evidence(vs[3]), k3);
@@ -39,7 +39,7 @@ test "distinct approved domains, same-domain and repeat do not count, any mismat
     var forged = good;
     forged[124] ^= 1;
     try t.expectError(error.InvalidSignature, q.evaluate(plan, policy, &vs, &.{ &a, &forged }));
-    try t.expectEqual(@as(usize, 3514), good.len);
+    try t.expectEqual(@as(usize, 3546), good.len);
     for (0..q.payload_bytes) |i| {
         var changed_byte = good;
         changed_byte[i] ^= 1;
@@ -70,6 +70,17 @@ test "distinct approved domains, same-domain and repeat do not count, any mismat
         std.mem.reverse([]const u8, selected[0..count]);
         try t.expectEqual(out, try q.evaluate(plan, policy, &vs, selected[0..count]));
     }
+    const ab = try q.evaluate(plan, policy, &vs, &.{ &a, &good });
+    try t.expectEqual(ab, try q.evaluate(plan, policy, &vs, &.{ &good, &a, &a }));
+    try t.expect(!std.mem.eql(u8, &ab.transcript, &(try q.evaluate(plan, policy, &vs, &.{ &a, &good, &bad })).transcript));
+    var moved = vs;
+    moved[3].fault_domain = @splat(9);
+    const changed_domain = try q.evaluate(plan, policy, &moved, &.{ &a, &good });
+    try t.expectEqual(ab.verdict, changed_domain.verdict);
+    try t.expect(!std.mem.eql(u8, &ab.transcript, &changed_domain.transcript));
+    var stale = plan;
+    stale.producer_receipt = @splat(10);
+    try t.expectError(error.WrongEvidence, q.evaluate(stale, policy, &vs, &.{ &a, &good }));
     const dup = vs ++ [_]q.Validator{vs[1]};
     try t.expectError(error.AmbiguousValidator, q.evaluate(plan, policy, &dup, &.{ &a, &good }));
 }
@@ -94,6 +105,14 @@ test "plan can only come from local acknowledged signed producer and pinned expe
     _ = try r.submitLocal(1, &local, policy, &.{v.worker}, &signed, 1);
     const plan = try q.planFromLocal(1, &local, policy, &.{v}, work.digest(), @splat(5), @splat(6), 2);
     try t.expectEqual(v.worker.id, plan.producer_id);
+    const old = r.Receipt{ .lease = l, .result = .{ .artifact = @splat(5), .evidence = @splat(7) } };
+    try t.expectEqual(q.producerCommitment(old), plan.producer_receipt);
+    var retry = old;
+    retry.lease.epoch += 1;
+    try t.expect(!std.mem.eql(u8, &q.producerCommitment(retry), &plan.producer_receipt));
+    retry = old;
+    retry.result.evidence = @splat(8);
+    try t.expect(!std.mem.eql(u8, &q.producerCommitment(retry), &plan.producer_receipt));
     try t.expectError(error.WrongEvidence, q.planFromLocal(1, &local, policy, &.{v}, work.digest(), @splat(9), @splat(6), 2));
     const retained = try r.retainedPath(a, path, l);
     defer a.free(retained);
