@@ -290,3 +290,32 @@ test "bound segment trust digest commits queue identity across rotation and reco
     try t.expectEqual(w.Submission.duplicate, try log.submit(first.?, result, 3));
     try t.expectError(error.WrongCoordinator, log.requireQueue(q2));
 }
+
+test "read-only claim and duplicate preflight preserve exact durable tick and bytes" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var log = try s.LocalLog(1024).create(a, t.io, tmp.dir, "polls.bin", policy);
+    defer log.close();
+    _ = try log.add(work0);
+    const lease = (try log.claim(permit(@splat(5)), 10, 20)).?;
+    const result: w.Result = .{ .artifact = @splat(8), .evidence = @splat(9) };
+    try t.expectEqual(w.Submission.recorded_unverified, try log.submit(lease, result, 11));
+    const prior_seq = log.state.seq;
+    const prior_head = log.state.last_hash;
+    const size = (try tmp.dir.statFile(t.io, "polls.bin", .{})).size;
+    try t.expectEqual(@as(?w.Lease, null), try log.claim(permit(@splat(5)), 11, 20));
+    try t.expectEqual(w.Submission.duplicate, try log.submit(lease, result, 11));
+    try t.expectError(error.NotAllowed, log.claim(permit(@splat(5)), 12, 0));
+    try t.expectError(error.ConflictingDuplicate, log.submit(lease, .{ .artifact = @splat(7), .evidence = @splat(9) }, 12));
+    try t.expectEqual(@as(u64, 11), log.state.book.last_tick);
+    try t.expectEqual(prior_seq, log.state.seq);
+    try t.expectEqual(prior_head, log.state.last_hash);
+    try t.expectEqual(size, (try tmp.dir.statFile(t.io, "polls.bin", .{})).size);
+    try t.expectEqual(@as(?w.Lease, null), try log.claim(permit(@splat(5)), 12, 20));
+    try t.expectEqual(prior_seq + 1, log.state.seq);
+    try t.expectEqual(w.Submission.duplicate, try log.submit(lease, result, 13));
+    try t.expectEqual(prior_seq + 2, log.state.seq);
+    try t.expectError(error.ClockRewind, log.submit(lease, result, 12));
+    try t.expectEqual(@as(u64, 13), log.state.book.last_tick);
+}
