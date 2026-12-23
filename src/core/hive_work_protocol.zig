@@ -80,8 +80,14 @@ pub const LocalPermit = struct {
     local_model: Digest = zero,
     env: Digest = zero,
     peer: Digest = zero,
+    fn ready(p: LocalPermit, policy: Policy) bool {
+        return policy.enabled and p.consent and !p.foreground_busy and p.thermal_ok and p.memory_fit and !std.mem.eql(u8, &p.peer, &zero);
+    }
+    fn matches(p: LocalPermit, w: Work) bool {
+        return std.mem.eql(u8, &p.env, &w.env) and std.mem.eql(u8, &p.local_model, &w.model);
+    }
     pub fn allows(p: LocalPermit, w: Work, policy: Policy) bool {
-        return policy.enabled and p.consent and !p.foreground_busy and p.thermal_ok and p.memory_fit and !std.mem.eql(u8, &p.peer, &zero) and std.mem.eql(u8, &p.env, &w.env) and std.mem.eql(u8, &p.local_model, &w.model);
+        return p.ready(policy) and p.matches(w);
     }
 };
 pub const Lease = struct { task: Digest, peer: Digest, epoch: u64, expires: u64 };
@@ -158,10 +164,11 @@ pub fn Book(comptime capacity: usize) type {
         /// mixed-version queue avoids changing the ordinary event-log selector.
         pub fn requireReceiptFloor(self: *const Self, policy: Policy, permit: LocalPermit, minimum: u32) !void {
             if (minimum > policy.max_receipt_bytes) return error.TransferBudget;
-            for (self.records[0..self.len]) |record| {
-                if (record.status == .submitted) continue;
+            if (!permit.ready(policy)) return;
+            for (self.records[0..self.len]) |*record| {
+                if (record.status == .submitted or !permit.matches(record.work)) continue;
                 record.work.validate(policy) catch continue;
-                if (permit.allows(record.work, policy) and record.work.receipt_bytes < minimum) return error.TransferBudget;
+                if (record.work.receipt_bytes < minimum) return error.TransferBudget;
             }
         }
         pub const ClaimPlan = struct { index: usize, lease: Lease };
@@ -171,10 +178,10 @@ pub fn Book(comptime capacity: usize) type {
             if (now < self.last_tick) return error.ClockRewind;
             if (!policy.enabled or ttl == 0 or ttl > policy.max_lease_ticks) return error.NotAllowed;
             const expires = std.math.add(u64, now, ttl) catch return error.ClockOverflow;
+            if (!permit.ready(policy)) return null;
             for (self.records[0..self.len], 0..) |*r, index| {
-                if (r.status == .submitted or (r.status == .leased and now < r.expires)) continue;
+                if (r.status == .submitted or (r.status == .leased and now < r.expires) or !permit.matches(r.work)) continue;
                 r.work.validate(policy) catch continue;
-                if (!permit.allows(r.work, policy)) continue;
                 const epoch = std.math.add(u64, r.epoch, 1) catch return error.EpochOverflow;
                 return .{ .index = index, .lease = .{ .task = r.key, .peer = permit.peer, .epoch = epoch, .expires = expires } };
             }
