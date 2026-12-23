@@ -9,8 +9,8 @@ const durable = @import("hive_work_durable.zig");
 const journal = @import("hive_journal.zig");
 const Digest = w.Digest;
 const zero: Digest = @splat(0);
-const domain = "myelin.hive.independent-validation.v1\x00";
-pub const payload_bytes = 205;
+const domain = "myelin.hive.independent-validation.v2\x00";
+pub const payload_bytes = 237;
 pub const envelope_bytes = payload_bytes + crypto.sig_bytes;
 pub const Validator = struct {
     worker: receipt.Worker,
@@ -26,6 +26,7 @@ pub const Plan = struct {
     artifact: Digest,
     expected_output: Digest,
     producer_id: Digest,
+    producer_receipt: Digest,
     required_domains: u8 = 2,
     max_trials: u32 = 1_000_000,
 };
@@ -38,9 +39,10 @@ pub const Evidence = struct {
     env: Digest,
     trials: u32,
     elapsed_ns: u64,
+    producer_receipt: Digest,
     pub fn encode(v: Evidence) [payload_bytes]u8 {
         var b: [payload_bytes]u8 = undefined;
-        b[0] = 1;
+        b[0] = 2;
         @memcpy(b[1..33], &v.task);
         @memcpy(b[33..65], &v.artifact);
         @memcpy(b[65..97], &v.validator);
@@ -49,13 +51,14 @@ pub const Evidence = struct {
         @memcpy(b[161..193], &v.env);
         std.mem.writeInt(u32, b[193..197], v.trials, .little);
         std.mem.writeInt(u64, b[197..205], v.elapsed_ns, .little);
+        @memcpy(b[205..237], &v.producer_receipt);
         return b;
     }
     pub fn decode(b: []const u8) !Evidence {
         if (b.len != payload_bytes) return error.InvalidEvidenceLength;
-        if (b[0] != 1) return error.InvalidEvidenceVersion;
-        const v: Evidence = .{ .task = b[1..33].*, .artifact = b[33..65].*, .validator = b[65..97].*, .observed_output = b[97..129].*, .oracle = b[129..161].*, .env = b[161..193].*, .trials = std.mem.readInt(u32, b[193..197], .little), .elapsed_ns = std.mem.readInt(u64, b[197..205], .little) };
-        for ([_]Digest{ v.task, v.artifact, v.validator, v.observed_output, v.oracle, v.env }) |id| if (same(id, zero)) return error.MissingIdentity;
+        if (b[0] != 2) return error.InvalidEvidenceVersion;
+        const v: Evidence = .{ .task = b[1..33].*, .artifact = b[33..65].*, .validator = b[65..97].*, .observed_output = b[97..129].*, .oracle = b[129..161].*, .env = b[161..193].*, .trials = std.mem.readInt(u32, b[193..197], .little), .elapsed_ns = std.mem.readInt(u64, b[197..205], .little), .producer_receipt = b[205..237].* };
+        for ([_]Digest{ v.task, v.artifact, v.validator, v.observed_output, v.oracle, v.env, v.producer_receipt }) |id| if (same(id, zero)) return error.MissingIdentity;
         if (v.trials == 0 or v.elapsed_ns == 0) return error.InvalidMeasurement;
         return v;
     }
@@ -98,11 +101,41 @@ pub fn planFromLocal(comptime capacity: usize, local: *const durable.Local(capac
     const signed = try receipt.admit(work, policy, &.{producer.worker}, envelope);
     const expect = (receipt.Receipt{ .lease = recorded.lease, .result = recorded.result }).encode();
     if (!std.mem.eql(u8, &signed.encode(), &expect)) return error.WrongEvidence;
-    return .{ .work = work, .artifact = expected_artifact, .expected_output = expected_output, .producer_id = producer.worker.id, .required_domains = required_domains };
+    return .{ .work = work, .artifact = expected_artifact, .expected_output = expected_output, .producer_id = producer.worker.id, .producer_receipt = producerCommitment(signed), .required_domains = required_domains };
 }
 
 pub const Verdict = enum { waiting, qualified_for_review, quarantined };
-pub const Quorum = struct { verdict: Verdict, distinct_domains: usize, valid_receipts: usize };
+pub const Quorum = struct { verdict: Verdict, distinct_domains: usize, valid_receipts: usize, transcript: Digest };
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+/// Commits to the canonical authenticated lease epoch, producer and result, not
+/// signature encoding. Validators must observe this exact producer receipt.
+pub fn producerCommitment(r: receipt.Receipt) Digest {
+    var h = Sha256.init(.{});
+    h.update("myelin.hive.producer-receipt.v1\x00");
+    h.update(&r.encode());
+    return h.finalResult();
+}
+fn digestLess(_: void, a: Digest, b: Digest) bool {
+    return std.mem.order(u8, &a, &b) == .lt;
+}
+fn transcript(plan: Plan, policy: w.Policy, producer: Validator, leaves: []Digest) Digest {
+    std.mem.sort(Digest, leaves, {}, digestLess);
+    var h = Sha256.init(.{});
+    h.update("myelin.hive.quorum-transcript.v1\x00");
+    for ([_]Digest{ plan.work.digest(), plan.artifact, plan.expected_output, plan.producer_id, plan.producer_receipt, producer.fault_domain }) |id| h.update(&id);
+    h.update(&.{plan.required_domains});
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, plan.max_trials, .little);
+    h.update(&b);
+    std.mem.writeInt(u32, &b, policy.max_receipt_bytes, .little);
+    h.update(&b);
+    for (leaves, 0..) |leaf, i| {
+        if (i > 0 and same(leaf, leaves[i - 1])) continue;
+        h.update(&leaf);
+    }
+    return h.finalResult();
+}
 /// Bound the accepted compact input count. Exact duplicates do not create new
 /// votes; one authenticated mismatch quarantines even if a majority agrees.
 /// Conflicting same-key evidence also quarantines, preventing equivocation from
@@ -110,7 +143,7 @@ pub const Quorum = struct { verdict: Verdict, distinct_domains: usize, valid_rec
 pub fn evaluate(plan: Plan, policy: w.Policy, validators: []const Validator, envelopes: []const []const u8) !Quorum {
     if (!policy.enabled) return error.NotAllowed;
     try plan.work.validate(policy);
-    if (same(plan.artifact, zero) or same(plan.expected_output, zero) or same(plan.producer_id, zero) or plan.required_domains < 2 or plan.required_domains > 64 or plan.max_trials == 0) return error.InvalidPlan;
+    if (same(plan.artifact, zero) or same(plan.expected_output, zero) or same(plan.producer_id, zero) or same(plan.producer_receipt, zero) or plan.required_domains < 2 or plan.required_domains > 64 or plan.max_trials == 0) return error.InvalidPlan;
     if (envelopes.len > 64 or envelope_bytes > plan.work.receipt_bytes or envelope_bytes > policy.max_receipt_bytes) return error.TransferBudget;
     const producer = try pinned(validators, plan.producer_id);
     if (!same(producer.env, plan.work.env)) return error.WrongEvidence;
@@ -120,10 +153,12 @@ pub fn evaluate(plan: Plan, policy: w.Policy, validators: []const Validator, env
     var seen: usize = 0;
     var nd: usize = 0;
     var conflict = false;
+    var leaves: [64]Digest = undefined;
+    var nl: usize = 0;
     for (envelopes) |raw| {
         if (raw.len != envelope_bytes) return error.InvalidEvidenceLength;
         const v = try Evidence.decode(raw[0..payload_bytes]);
-        if (!same(v.task, plan.work.digest()) or !same(v.artifact, plan.artifact) or !same(v.oracle, plan.work.oracle) or !same(v.env, plan.work.env) or v.trials > plan.max_trials) return error.WrongEvidence;
+        if (!same(v.task, plan.work.digest()) or !same(v.artifact, plan.artifact) or !same(v.producer_receipt, plan.producer_receipt) or !same(v.oracle, plan.work.oracle) or !same(v.env, plan.work.env) or v.trials > plan.max_trials) return error.WrongEvidence;
         const signer = try pinned(validators, v.validator);
         if (!same(signer.env, plan.work.env) or same(signer.worker.id, producer.worker.id) or same(signer.fault_domain, producer.fault_domain)) return error.NotIndependent;
         const raw_sig: *const [crypto.sig_bytes]u8 = raw[payload_bytes..][0..crypto.sig_bytes];
@@ -131,6 +166,12 @@ pub fn evaluate(plan: Plan, policy: w.Policy, validators: []const Validator, env
         try crypto.verify(&signer.worker.public_key, &signing(v), &sig);
         var digest: Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(&v.encode(), &digest, .{});
+        var leaf = Sha256.init(.{});
+        leaf.update("myelin.hive.quorum-leaf.v1\x00");
+        leaf.update(&digest);
+        leaf.update(&signer.fault_domain);
+        leaves[nl] = leaf.finalResult();
+        nl += 1;
         var repeat = false;
         for (seen_ids[0..seen], seen_evidence[0..seen]) |id, prior| if (same(id, v.validator)) {
             repeat = true;
@@ -152,5 +193,5 @@ pub fn evaluate(plan: Plan, policy: w.Policy, validators: []const Validator, env
             nd += 1;
         }
     }
-    return .{ .verdict = if (conflict) .quarantined else if (nd >= plan.required_domains) .qualified_for_review else .waiting, .distinct_domains = nd, .valid_receipts = seen };
+    return .{ .verdict = if (conflict) .quarantined else if (nd >= plan.required_domains) .qualified_for_review else .waiting, .distinct_domains = nd, .valid_receipts = seen, .transcript = transcript(plan, policy, producer, leaves[0..nl]) };
 }
