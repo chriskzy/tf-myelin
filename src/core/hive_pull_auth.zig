@@ -145,6 +145,7 @@ pub fn Challenges(comptime capacity: usize) type {
         /// A trusted owner binds this logical queue and challenge issuer in its
         /// local manifest; no network participant can choose the storage handle.
         pub fn claimLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
+            try local.requireQueue(self.coordinator);
             const ttl = try self.consume(local.policy, permit, workers, envelope, now);
             // Every signed assignment must also fit a compact independent
             // validator receipt; an unreviewable job is refused before a lease.

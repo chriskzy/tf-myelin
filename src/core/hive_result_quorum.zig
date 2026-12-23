@@ -111,6 +111,7 @@ pub fn planFromLocal(comptime capacity: usize, local: *const durable.Local(capac
 /// identical leases in distinct queues cannot share validator evidence.
 pub fn planFromLog(comptime capacity: usize, local: *const log_storage.LocalLog(capacity), queue: Digest, prefix: []const u8, validators: []const Validator, task: Digest, expected_artifact: Digest, expected_output: Digest, required_domains: u8) !Plan {
     try local.ensureHealthy();
+    try local.requireQueue(queue);
     if (!local.policy.enabled) return error.NotAllowed;
     if (same(queue, zero) or same(expected_artifact, zero) or same(expected_output, zero) or required_domains < 2 or required_domains > 64) return error.InvalidPlan;
     const work = local.state.book.lookupWork(task) orelse return error.UnknownTask;

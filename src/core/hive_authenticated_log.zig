@@ -76,6 +76,7 @@ pub fn retainedPath(a: std.mem.Allocator, prefix: []const u8, queue: w.Digest, l
 /// fallback: old signatures do not bind this queue.
 pub fn submit(comptime capacity: usize, local: *s.LocalLog(capacity), queue: w.Digest, prefix: []const u8, workers: []const r.Worker, envelope: []const u8, now: u64) !w.Submission {
     try local.ensureHealthy();
+    try local.requireQueue(queue);
     if (!local.policy.enabled) return error.NotAllowed;
     if (envelope.len != envelope_bytes) return error.InvalidReceiptLength;
     const parsed = try Receipt.decode(envelope[0..payload_bytes]);

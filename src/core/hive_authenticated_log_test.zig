@@ -34,9 +34,9 @@ test "signed log pulls and queue-bound receipts survive exact rotation without c
     const k = try c.generateDeterministic(@splat(1));
     const k2 = try c.generateDeterministic(@splat(2));
     const pins = [_]r.Worker{pin(k)};
-    var left = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "a.bin", policy);
+    var left = try s.LocalLog(4).createBound(alloc, t.io, tmp.dir, "a.bin", policy, queue1);
     defer left.close();
-    var right = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "b.bin", policy);
+    var right = try s.LocalLog(4).createBound(alloc, t.io, tmp.dir, "b.bin", policy, queue2);
     defer right.close();
     _ = try left.add(work);
     _ = try right.add(work);
@@ -47,6 +47,8 @@ test "signed log pulls and queue-bound receipts survive exact rotation without c
     const req1 = try signedPull(try challenges1.issue(policy, &pins, pins[0].id, 1, 10), k);
     const req2 = try signedPull(try challenges2.issue(policy, &pins, pins[0].id, 1, 10), k);
     try t.expectError(error.WrongCoordinator, challenges2.claimLog(4, &right, permit(pins[0].id), &pins, &req1, 2));
+    // Even a real q2 authorization must not mutate the q1 log.
+    try t.expectError(error.WrongCoordinator, challenges2.claimLog(4, &left, permit(pins[0].id), &pins, &req2, 2));
     const lease1 = (try challenges1.claimLog(4, &left, permit(pins[0].id), &pins, &req1, 2)).?;
     const lease2 = (try challenges2.claimLog(4, &right, permit(pins[0].id), &pins, &req2, 2)).?;
     try t.expectEqual(lease1, lease2); // independently identical epoch/expiry
@@ -58,6 +60,16 @@ test "signed log pulls and queue-bound receipts survive exact rotation without c
     const legacy = try r.encodeSigned(receipt.inner, k);
     try t.expectError(error.InvalidReceiptLength, a.submit(4, &left, queue1, prefix, &pins, &legacy, 3));
     try t.expectError(error.WrongCoordinator, a.submit(4, &right, queue2, prefix, &pins, &signed, 3));
+    try t.expectError(error.WrongCoordinator, a.submit(4, &left, queue2, prefix, &pins, &signed, 3));
+    var valid_other_queue = receipt;
+    valid_other_queue.queue = queue2;
+    const other_signed = try a.sign(valid_other_queue, k);
+    try t.expectError(error.WrongCoordinator, a.submit(4, &left, queue2, prefix, &pins, &other_signed, 3));
+
+    var unbound = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "legacy-unbound.bin", policy);
+    defer unbound.close();
+    try t.expectError(error.MissingQueueBinding, a.submit(4, &unbound, queue1, prefix, &pins, &signed, 3));
+
     // Re-label a valid queue-bound receipt as another coordinator: the signature
     // must fail even though the task and lease bytes are exactly identical.
     var relabelled = signed;
@@ -105,7 +117,7 @@ test "interrupted receipt-first storage refuses equivocation and pull failure co
     defer alloc.free(prefix);
     const k = try c.generateDeterministic(@splat(1));
     const pins = [_]r.Worker{pin(k)};
-    var log = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "a.bin", policy);
+    var log = try s.LocalLog(4).createBound(alloc, t.io, tmp.dir, "a.bin", policy, queue1);
     defer log.close();
     _ = try log.add(work);
     var challenges = try h.Challenges(1).initForTesting(queue1, @splat(21));
@@ -142,7 +154,7 @@ test "signed log pull refuses incompatible legacy receipt budgets before claimin
     defer tmp.cleanup();
     const k = try c.generateDeterministic(@splat(1));
     const pins = [_]r.Worker{pin(k)};
-    var log = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "legacy.bin", policy);
+    var log = try s.LocalLog(4).createBound(alloc, t.io, tmp.dir, "legacy.bin", policy, queue1);
     defer log.close();
     var older = work;
     older.receipt_bytes = r.envelope_bytes;
@@ -155,7 +167,7 @@ test "signed log pull refuses incompatible legacy receipt budgets before claimin
     try t.expectError(error.StaleChallenge, challenges.claimLog(4, &log, permit(pins[0].id), &pins, &request, 2));
     // A v2 producer receipt fits, but an independent review receipt does not.
     // This distinct queue must also remain unleased, not unreviewable.
-    var result_only = try s.LocalLog(4).create(alloc, t.io, tmp.dir, "result-only.bin", policy);
+    var result_only = try s.LocalLog(4).createBound(alloc, t.io, tmp.dir, "result-only.bin", policy, queue1);
     defer result_only.close();
     var unreviewable = work;
     unreviewable.receipt_bytes = a.envelope_bytes;

@@ -194,3 +194,99 @@ test "prepared rotation refuses corruption before thawing" {
     try t.expectError(error.RotationPending, log.claim(permit(@splat(4)), 1, 10));
     try t.expectEqual(@as(u64, l.record_bytes), (try tmp.dir.statFile(t.io, "first.bin", .{})).size);
 }
+
+test "bound genesis commits exact queue identity to first event and rejects relabelled raw files" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const q1: w.Digest = @splat(21);
+    const q2: w.Digest = @splat(22);
+    try t.expectError(error.MissingQueueBinding, s.LocalLog(4).createBound(a, t.io, tmp.dir, "zero.bin", policy, @splat(0)));
+    var unbound = try s.LocalLog(4).create(a, t.io, tmp.dir, "legacy.bin", policy);
+    defer unbound.close();
+    try t.expectError(error.MissingQueueBinding, unbound.requireQueue(q1));
+    var left = try s.LocalLog(4).createBound(a, t.io, tmp.dir, "one.bin", policy, q1);
+    var live = true;
+    defer if (live) left.close();
+    var right = try s.LocalLog(4).createBound(a, t.io, tmp.dir, "two.bin", policy, q2);
+    defer right.close();
+    try t.expect(!std.mem.eql(u8, &left.state.last_hash, &right.state.last_hash));
+    _ = try left.add(work0);
+    _ = try right.add(work0);
+    try expectBook(&left.state.book, &right.state.book);
+    try t.expect(!std.mem.eql(u8, &left.state.last_hash, &right.state.last_hash));
+    try t.expectError(error.WrongCoordinator, left.requireQueue(q2));
+    const old_head = left.state.last_hash;
+    left.close();
+    live = false;
+    try t.expectError(error.WrongCoordinator, s.LocalLog(4).openBound(a, t.io, tmp.dir, "one.bin", policy, q2, 1, 0, old_head));
+    {
+        const f = try tmp.dir.openFile(t.io, "one.bin", .{ .mode = .read_write, .follow_symlinks = false });
+        defer f.close(t.io);
+        try f.writePositionalAll(t.io, &try s.boundHeader(q2), 0);
+        try f.sync(t.io);
+    }
+    // Relabeled header alone cannot make a q1 hash-chain become q2.
+    try t.expectError(error.LogSequence, s.LocalLog(4).openBound(a, t.io, tmp.dir, "one.bin", policy, q2, 1, 0, old_head));
+    {
+        const f = try tmp.dir.openFile(t.io, "one.bin", .{ .mode = .read_write, .follow_symlinks = false });
+        defer f.close(t.io);
+        try f.writePositionalAll(t.io, &try s.boundHeader(q1), 0);
+        try f.sync(t.io);
+    }
+    try t.expectError(error.LogHeadMismatch, s.LocalLog(4).openBound(a, t.io, tmp.dir, "one.bin", policy, q1, 1, 0, @splat(0)));
+    left = try s.LocalLog(4).openBound(a, t.io, tmp.dir, "one.bin", policy, q1, 1, 0, old_head);
+    live = true;
+    try left.requireQueue(q1);
+    try t.expectEqual(@as(u64, 2), left.state.seq);
+    // Live header corruption detected before a new append, with state intact.
+    try left.file.writePositionalAll(t.io, &try s.boundHeader(q2), 0);
+    try t.expectError(error.WrongCoordinator, left.claim(permit(@splat(5)), 1, 10));
+    try t.expectEqual(@as(u64, 2), left.state.seq);
+    try t.expect(left.poisoned);
+}
+
+test "bound segment trust digest commits queue identity across rotation and recovery" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const q1: w.Digest = @splat(21);
+    const q2: w.Digest = @splat(22);
+    var log = try s.LocalLog(4).createBound(a, t.io, tmp.dir, "one.bin", policy, q1);
+    var live = true;
+    defer if (live) log.close();
+    _ = try log.add(work0);
+    const first = try log.claim(permit(@splat(5)), 1, 10);
+    const trust = try log.prepareRotation(tmp.dir, "two.bin");
+    try log.activatePrepared(trust);
+    const result: w.Result = .{ .artifact = @splat(8), .evidence = @splat(9) };
+    try t.expectEqual(w.Submission.recorded_unverified, try log.submit(first.?, result, 2));
+    const before = log.state;
+    const size = (try tmp.dir.statFile(t.io, "two.bin", .{})).size;
+    log.close();
+    live = false;
+    try t.expectError(error.WrongCoordinator, s.LocalLog(4).openBoundSegment(a, t.io, tmp.dir, "two.bin", policy, q2, trust, before.seq, 2, before.last_hash));
+    {
+        const f = try tmp.dir.openFile(t.io, "two.bin", .{ .mode = .read_write, .follow_symlinks = false });
+        defer f.close(t.io);
+        try f.writePositionalAll(t.io, &try s.boundHeader(q2), 0);
+        try f.sync(t.io);
+    }
+    // Even after forged header relabeling, the independently trusted anchor
+    // digest remains q1-specific. No restart frame is appended on refusal.
+    try t.expectError(error.AnchorMismatch, s.LocalLog(4).openBoundSegment(a, t.io, tmp.dir, "two.bin", policy, q2, trust, before.seq, 2, before.last_hash));
+    try t.expectEqual(size, (try tmp.dir.statFile(t.io, "two.bin", .{})).size);
+    {
+        const f = try tmp.dir.openFile(t.io, "two.bin", .{ .mode = .read_write, .follow_symlinks = false });
+        defer f.close(t.io);
+        try f.writePositionalAll(t.io, &try s.boundHeader(q1), 0);
+        try f.sync(t.io);
+    }
+    try t.expectError(error.LogHeadMismatch, s.LocalLog(4).openBoundSegment(a, t.io, tmp.dir, "two.bin", policy, q1, trust, before.seq, 2, @splat(0)));
+    log = try s.LocalLog(4).openBoundSegment(a, t.io, tmp.dir, "two.bin", policy, q1, trust, before.seq, 2, before.last_hash);
+    live = true;
+    try log.requireQueue(q1);
+    try t.expectEqual(before.seq + 1, log.state.seq);
+    try t.expectEqual(w.Submission.duplicate, try log.submit(first.?, result, 3));
+    try t.expectError(error.WrongCoordinator, log.requireQueue(q2));
+}
