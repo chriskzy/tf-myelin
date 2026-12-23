@@ -153,6 +153,73 @@ pub fn validateSigner(owner: Digest, pair: crypto.MLDSA65.KeyPair) !crypto.MLDSA
     return derived;
 }
 
+/// Separate trusted owner-side binding; never persist or send its secret
+/// integrity digest. This is corruption detection within one serialized
+/// process, not protection against arbitrary code changing all its memory.
+pub const SignerPin = struct {
+    queue: Digest,
+    owner: Digest,
+    integrity: Digest,
+};
+
+/// Only canonical encoded key bytes are retained; no unencoded or cached
+/// secret objects can escape the integrity check. Caller-owned transient
+/// copies still require the usual secret-handling discipline.
+pub const ProvisionedSigner = struct {
+    public_bytes: [crypto.pk_bytes]u8,
+    secret_bytes: [crypto.sk_bytes]u8,
+
+    fn fingerprint(self: *const ProvisionedSigner, queue: Digest, owner: Digest) Digest {
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&sha));
+        sha.update("myelin.hive.owner-ack-local-signer-integrity.v1\x00");
+        sha.update(&queue);
+        sha.update(&owner);
+        sha.update(&self.public_bytes);
+        sha.update(&self.secret_bytes);
+        return sha.finalResult();
+    }
+    fn decode(self: *const ProvisionedSigner) !crypto.MLDSA65.KeyPair {
+        const public_key = crypto.MLDSA65.PublicKey.fromBytes(self.public_bytes) catch return error.WrongOwner;
+        var secret_key = crypto.MLDSA65.SecretKey.fromBytes(self.secret_bytes) catch return error.WrongOwner;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&secret_key));
+        var roundtrip = secret_key.toBytes();
+        defer std.crypto.secureZero(u8, &roundtrip);
+        if (!std.crypto.timing_safe.eql([crypto.sk_bytes]u8, self.secret_bytes, roundtrip)) return error.WrongOwner;
+        if (!std.mem.eql(u8, &self.public_bytes, &public_key.toBytes())) return error.WrongOwner;
+        return .{ .public_key = public_key, .secret_key = secret_key };
+    }
+    /// Construct once from exact canonical bytes, then run the original
+    /// conservative sign/verify preflight on the reconstructed pair.
+    /// Neither successful nor failed credentials are serialized.
+    pub fn prepare(queue: Digest, owner: Digest, pair: crypto.MLDSA65.KeyPair) !struct { credential: ProvisionedSigner, pin: SignerPin } {
+        if (same(queue, zero) or same(owner, zero)) return error.WrongOwner;
+        var credential: ProvisionedSigner = .{ .public_bytes = pair.public_key.toBytes(), .secret_bytes = pair.secret_key.toBytes() };
+        defer credential.clear();
+        var canonical = try credential.decode();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&canonical));
+        var validated = try validateSigner(owner, canonical);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&validated));
+        // Ensure the exact bytes signed and decoded at provisioning are
+        // also the bytes pinned for every subsequent admission.
+        var validated_bytes = validated.secret_key.toBytes();
+        defer std.crypto.secureZero(u8, &validated_bytes);
+        if (!std.crypto.timing_safe.eql([crypto.sk_bytes]u8, credential.secret_bytes, validated_bytes) or !std.mem.eql(u8, &credential.public_bytes, &validated.public_key.toBytes())) return error.WrongOwner;
+        return .{ .credential = credential, .pin = .{ .queue = queue, .owner = owner, .integrity = credential.fingerprint(queue, owner) } };
+    }
+    /// The caller supplies the independent startup pin and expected owner
+    /// identity; queue and owner substitutions fail before any claim.
+    pub fn checkedPair(self: *const ProvisionedSigner, pin: SignerPin, queue: Digest, expected_owner: Digest) !crypto.MLDSA65.KeyPair {
+        if (same(queue, zero) or same(expected_owner, zero) or !same(pin.queue, queue) or !same(pin.owner, expected_owner)) return error.WrongOwner;
+        if (!same(pin.integrity, self.fingerprint(queue, expected_owner))) return error.SignerIntegrityChanged;
+        if (!same(expected_owner, crypto.keyIdBytes(&self.public_bytes))) return error.WrongOwner;
+        return self.decode();
+    }
+    pub fn clear(self: *ProvisionedSigner) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
+};
+
 /// Trusted in-process signer, NOT a standalone work-admission operation.
 /// Owner.claimBatchSigned is the local after-manifest acknowledgement route.
 pub fn signTrusted(receipt: Receipt, pair: crypto.MLDSA65.KeyPair) ![envelope_bytes]u8 {

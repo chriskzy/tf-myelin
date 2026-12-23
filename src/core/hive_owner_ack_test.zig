@@ -346,6 +346,8 @@ test "signed response transfer budget refuses before consuming original v2 nonce
     const before = owner.manifest;
     const size = (try owner.log.file.stat(t.io)).size;
     try t.expectError(error.TransferBudget, owner.claimBatchSigned(1, &challenges, p, &pins, &signed, 2, ownerPin(key).id, key));
+    try owner.provisionSigner(ownerPin(key).id, key);
+    try t.expectError(error.TransferBudget, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, ownerPin(key).id));
     try t.expectEqual(before, owner.manifest);
     try t.expectEqual(size, (try owner.log.file.stat(t.io)).size);
     try t.expectError(error.TransferBudget, a.Verifier(2).init(ownerPin(key), queue, p.peer, tight, null));
@@ -383,4 +385,131 @@ test "changed manifest prevents signed ACK before nonce or log mutation" {
     try t.expectEqual(before, owner.manifest);
     try t.expectEqual(size, (try owner.log.file.stat(t.io)).size);
     try t.expectEqual(ch, challenges.slots[0].?);
+}
+
+test "provisioned signer integrity covers every encoded key byte and independent queue owner pin" {
+    const key = try c.generateDeterministic(@splat(91));
+    const other = try c.generateDeterministic(@splat(92));
+    const id = ownerPin(key).id;
+    var prepared = try a.ProvisionedSigner.prepare(queue, id, key);
+    defer prepared.credential.clear();
+    for (&prepared.credential.secret_bytes) |*byte| {
+        byte.* ^= 1;
+        try t.expectError(error.SignerIntegrityChanged, prepared.credential.checkedPair(prepared.pin, queue, id));
+        byte.* ^= 1;
+    }
+    for (&prepared.credential.public_bytes) |*byte| {
+        byte.* ^= 1;
+        try t.expectError(error.SignerIntegrityChanged, prepared.credential.checkedPair(prepared.pin, queue, id));
+        byte.* ^= 1;
+    }
+    try t.expectError(error.WrongOwner, prepared.credential.checkedPair(prepared.pin, @splat(99), id));
+    try t.expectError(error.WrongOwner, prepared.credential.checkedPair(prepared.pin, queue, ownerPin(other).id));
+    var bad_pin = prepared.pin;
+    bad_pin.integrity[0] ^= 1;
+    try t.expectError(error.SignerIntegrityChanged, prepared.credential.checkedPair(bad_pin, queue, id));
+    var other_credential = try a.ProvisionedSigner.prepare(queue, ownerPin(other).id, other);
+    defer other_credential.credential.clear();
+    try t.expectError(error.SignerIntegrityChanged, other_credential.credential.checkedPair(prepared.pin, queue, id));
+    try t.expectError(error.WrongOwner, other_credential.credential.checkedPair(other_credential.pin, queue, id));
+    var bad = key;
+    bad.secret_key.tr[0] ^= 1;
+    try t.expectError(error.WrongOwner, a.ProvisionedSigner.prepare(queue, id, bad));
+    var checked = try prepared.credential.checkedPair(prepared.pin, queue, id);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&checked));
+    try t.expectEqualSlices(u8, &key.public_key.toBytes(), &checked.public_key.toBytes());
+    try t.expectEqualSlices(u8, &key.secret_key.toBytes(), &checked.secret_key.toBytes());
+    prepared.credential.clear();
+    for (prepared.credential.secret_bytes) |byte| try t.expectEqual(@as(u8, 0), byte);
+    try t.expectError(error.SignerIntegrityChanged, prepared.credential.checkedPair(prepared.pin, queue, id));
+}
+
+test "provisioned owner refuses changed credential pin and incorrect startup without consuming challenge or FIFO" {
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "owner.manifest" });
+    defer alloc.free(path);
+    var owner = try m.Owner(3).create(alloc, t.io, tmp.dir, path, "events.bin", policy, queue);
+    var live = true;
+    defer if (live) owner.close();
+    const task = try owner.add(work);
+    var other = work;
+    other.seed = 2;
+    _ = try owner.add(other);
+    const key = try c.generateDeterministic(@splat(21));
+    const id = ownerPin(key).id;
+    const rogue = try c.generateDeterministic(@splat(23));
+    const worker = try c.generateDeterministic(@splat(22));
+    const pins = [_]r.Worker{workerPin(worker)};
+    const p = permit(pins[0].id);
+    var challenges = try h.Challenges(1).initForTesting(queue, @splat(93));
+    defer challenges.deinit();
+    const ch = try challenges.issue(policy, &pins, p.peer, 1, 10);
+    const signed = try h.signBatchPull(request(p.peer, ch.nonce, 5, 1), worker);
+    const before = owner.manifest;
+    const before_size = (try owner.log.file.stat(t.io)).size;
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    var corrupt = key;
+    corrupt.secret_key.tr[0] ^= 1;
+    try t.expectError(error.WrongOwner, owner.provisionSigner(id, corrupt));
+    try t.expect(owner.signer == null and owner.signer_pin == null);
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
+    try t.expectError(error.SignerNotProvisioned, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    try owner.provisionSigner(id, key);
+    try t.expectError(error.SignerAlreadyProvisioned, owner.provisionSigner(ownerPin(rogue).id, rogue));
+    try t.expectError(error.WrongOwner, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, ownerPin(rogue).id));
+    owner.signer.?.secret_bytes[0] ^= 1;
+    try t.expectError(error.SignerIntegrityChanged, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer.?.secret_bytes[0] ^= 1;
+    owner.signer.?.public_bytes[0] ^= 1;
+    try t.expectError(error.SignerIntegrityChanged, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer.?.public_bytes[0] ^= 1;
+    owner.signer_pin.?.integrity[0] ^= 1;
+    try t.expectError(error.SignerIntegrityChanged, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer_pin.?.integrity[0] ^= 1;
+    owner.signer_pin.?.owner[0] ^= 1;
+    try t.expectError(error.WrongOwner, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer_pin.?.owner[0] ^= 1;
+    owner.signer_pin.?.queue[0] ^= 1;
+    try t.expectError(error.WrongOwner, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer_pin.?.queue[0] ^= 1;
+    const saved = owner.signer.?;
+    const saved_pin = owner.signer_pin.?;
+    var swap = try a.ProvisionedSigner.prepare(queue, ownerPin(rogue).id, rogue);
+    defer swap.credential.clear();
+    owner.signer = swap.credential;
+    try t.expectError(error.SignerIntegrityChanged, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer_pin = swap.pin;
+    try t.expectError(error.WrongOwner, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id));
+    owner.signer = saved;
+    owner.signer_pin = saved_pin;
+    try t.expectEqual(before, owner.manifest);
+    try t.expectEqual(before_size, (try owner.log.file.stat(t.io)).size);
+    try t.expectEqual(w.CreditUse{ .live = 0, .receipt_bytes = 0 }, try owner.log.state.book.liveClaimCredit(p.peer, 2));
+    // Exact original nonce/FIFO still works, independently verified.
+    const ack = try owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 2, id);
+    var verifier = try a.Verifier(2).init(ownerPin(key), queue, p.peer, policy, null);
+    try verifier.begin(ch, &signed, 1);
+    const receipt = try verifier.verify(&ack, 2);
+    try t.expectEqual(task, receipt.claimed.leases[0].?.task);
+    try t.expectError(error.StaleChallenge, owner.claimBatchProvisioned(1, &challenges, p, &pins, &signed, 3, id));
+    const committed = owner.manifest;
+    owner.close();
+    live = false;
+    owner = try m.Owner(3).open(alloc, t.io, tmp.dir, path, policy, queue, committed.seq, committed.tick, committed.head);
+    live = true;
+    try t.expect(owner.signer == null and owner.signer_pin == null);
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
+    const next = try challenges.issue(policy, &pins, p.peer, 8, 10);
+    const next_signed = try h.signBatchPull(request(p.peer, next.nonce, 5, 1), worker);
+    const reopened = owner.manifest;
+    try t.expectError(error.SignerNotProvisioned, owner.claimBatchProvisioned(1, &challenges, p, &pins, &next_signed, 8, id));
+    try t.expectEqual(reopened, owner.manifest);
+    try owner.provisionSigner(id, key);
+    const next_ack = try owner.claimBatchProvisioned(1, &challenges, p, &pins, &next_signed, 8, id);
+    try verifier.begin(next, &next_signed, 8);
+    try t.expectEqual(@as(usize, 1), (try verifier.verify(&next_ack, 8)).claimed.len);
 }
