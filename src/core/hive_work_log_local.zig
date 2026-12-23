@@ -6,6 +6,32 @@ const builtin = @import("builtin");
 const w = @import("hive_work_protocol.zig");
 const l = @import("hive_work_log.zig");
 const Io = std.Io;
+const queue_magic = "MYQUEUE1";
+const queue_header_bytes = queue_magic.len + 32;
+fn same(a: w.Digest, b: w.Digest) bool {
+    return std.crypto.timing_safe.eql(w.Digest, a, b);
+}
+pub fn boundHeader(queue: w.Digest) ![queue_header_bytes]u8 {
+    _ = try l.boundGenesis(queue);
+    return queue_magic.* ++ queue;
+}
+fn verifyHeader(file: Io.File, io: Io, queue: w.Digest) !void {
+    var actual: [queue_header_bytes]u8 = undefined;
+    if (try file.readPositionalAll(io, &actual, 0) != actual.len) return error.MissingQueueBinding;
+    if (!std.mem.eql(u8, &actual, &try boundHeader(queue))) return error.WrongCoordinator;
+}
+fn boundAnchor(queue: w.Digest, bytes: []const u8) w.Digest {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("myelin.hive.bound-log-anchor.v1\x00");
+    h.update(&queue);
+    h.update(bytes);
+    return h.finalResult();
+}
+fn anchorTrust(queue: ?w.Digest, bytes: []const u8) !w.Digest {
+    if (bytes.len < 32) return error.InvalidAnchor;
+    return if (queue) |id| boundAnchor(id, bytes) else bytes[bytes.len - 32 ..][0..32].*;
+}
+
 fn safeName(name: []const u8) bool {
     if (name.len == 0 or name.len > 128 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
     for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return false;
@@ -26,6 +52,7 @@ pub fn LocalLog(comptime capacity: usize) type {
         poisoned: bool = false,
         data_offset: u64 = 0,
         pending_anchor: ?w.Digest = null,
+        queue_id: ?w.Digest = null,
 
         pub fn create(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy) !Self {
             if (!safeName(name)) return error.UnsafePath;
@@ -34,20 +61,40 @@ pub fn LocalLog(comptime capacity: usize) type {
             try file.sync(io);
             return .{ .a = a, .io = io, .file = file, .policy = policy };
         }
+        /// An explicit bound genesis has an immutable named queue header,
+        /// first-record hash commitment and separately trusted owner identity.
+        /// The ordinary create/open API is unbound and cannot serve v2 receipts.
+        pub fn createBound(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, queue: w.Digest) !Self {
+            if (!safeName(name)) return error.UnsafePath;
+            const header = try boundHeader(queue);
+            const file = try dir.createFile(io, name, .{ .read = true, .exclusive = true, .truncate = false, .permissions = permissions() });
+            errdefer file.close(io);
+            try file.writePositionalAll(io, &header, 0);
+            try file.sync(io);
+            return .{ .a = a, .io = io, .file = file, .policy = policy, .queue_id = queue, .data_offset = queue_header_bytes, .state = .{ .last_hash = try l.boundGenesis(queue) } };
+        }
         /// Open checks complete, bounded log framing, chain, fixed policy and
         /// optional trusted high-water/head. Fence old leases with an explicit
         /// synced restart event before supplying a usable coordinator object.
         pub fn open(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
+            return openInitial(a, io, dir, name, policy, null, min_seq, min_tick, expected_head);
+        }
+        pub fn openBound(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, queue: w.Digest, min_seq: u64, min_tick: u64, expected_head: w.Digest) !Self {
+            return openInitial(a, io, dir, name, policy, queue, min_seq, min_tick, expected_head);
+        }
+        fn openInitial(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, queue: ?w.Digest, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
             if (!safeName(name)) return error.UnsafePath;
             const file = try dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false });
             errdefer file.close(io);
             const st = try file.stat(io);
-            if (st.kind != .file or st.size > l.max_records * l.record_bytes) return error.UnsafePath;
-            const bytes = try a.alloc(u8, @intCast(st.size));
+            const offset: u64 = if (queue != null) queue_header_bytes else 0;
+            if (st.kind != .file or st.size < offset or st.size - offset > l.max_records * l.record_bytes) return error.UnsafePath;
+            if (queue) |id| try verifyHeader(file, io, id);
+            const bytes = try a.alloc(u8, @intCast(st.size - offset));
             defer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.CorruptLogTail;
-            const state = try l.Replay(capacity).replay(a, policy, bytes, min_seq, min_tick, expected_head);
-            var self: Self = .{ .state = state, .a = a, .io = io, .file = file, .policy = policy };
+            if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.CorruptLogTail;
+            const state = if (queue) |id| try l.Replay(capacity).replayBound(a, policy, id, bytes, min_seq, min_tick, expected_head) else try l.Replay(capacity).replay(a, policy, bytes, min_seq, min_tick, expected_head);
+            var self: Self = .{ .state = state, .a = a, .io = io, .file = file, .policy = policy, .data_offset = offset, .queue_id = queue };
             try self.append(min_tick, .{ .restart = {} });
             return self;
         }
@@ -60,8 +107,9 @@ pub fn LocalLog(comptime capacity: usize) type {
             if (!safeName(name)) return error.UnsafePath;
             const bytes = try self.state.anchor(self.a, self.policy);
             defer self.a.free(bytes);
-            const trust = bytes[bytes.len - 32 ..][0..32].*;
-            const state = try l.Replay(capacity).fromAnchor(self.policy, bytes, trust);
+            const trust = try anchorTrust(self.queue_id, bytes);
+            const state = try l.Replay(capacity).fromAnchor(self.policy, bytes, try anchorTrust(null, bytes));
+            if (self.queue_id) |id| try verifyHeader(self.file, self.io, id);
             const old_stat = try self.file.stat(self.io);
             const old_end = self.data_offset + (self.state.seq - self.state.base_seq) * l.record_bytes;
             if (old_stat.kind != .file or old_stat.size != old_end) {
@@ -72,13 +120,15 @@ pub fn LocalLog(comptime capacity: usize) type {
             errdefer file.close(self.io);
             var length: [8]u8 = undefined;
             std.mem.writeInt(u64, &length, @intCast(bytes.len), .little);
-            try file.writePositionalAll(self.io, &length, 0);
-            try file.writePositionalAll(self.io, bytes, length.len);
+            const offset: u64 = if (self.queue_id != null) queue_header_bytes else 0;
+            if (self.queue_id) |id| try file.writePositionalAll(self.io, &try boundHeader(id), 0);
+            try file.writePositionalAll(self.io, &length, offset);
+            try file.writePositionalAll(self.io, bytes, offset + length.len);
             try file.sync(self.io);
             self.file.close(self.io);
             self.file = file;
             self.state = state;
-            self.data_offset = length.len + bytes.len;
+            self.data_offset = offset + length.len + bytes.len;
             self.pending_anchor = trust;
             return trust;
         }
@@ -89,38 +139,58 @@ pub fn LocalLog(comptime capacity: usize) type {
             const expected = self.pending_anchor orelse return error.NoPendingRotation;
             if (!std.crypto.timing_safe.eql(w.Digest, expected, trusted_anchor)) return error.AnchorMismatch;
             const st = try self.file.stat(self.io);
-            if (st.kind != .file or st.size != self.data_offset or self.data_offset < 8) return error.LogSizeChanged;
+            const offset: u64 = if (self.queue_id != null) queue_header_bytes else 0;
+            if (st.kind != .file or st.size != self.data_offset or self.data_offset < offset + 8) return error.LogSizeChanged;
+            if (self.queue_id) |id| try verifyHeader(self.file, self.io, id);
             var length: [8]u8 = undefined;
-            if (try self.file.readPositionalAll(self.io, &length, 0) != length.len) return error.CorruptLogTail;
+            if (try self.file.readPositionalAll(self.io, &length, offset) != length.len) return error.CorruptLogTail;
             const len = std.mem.readInt(u64, &length, .little);
-            if (len != self.data_offset - 8 or len > l.maxAnchorBytes(capacity)) return error.InvalidAnchor;
+            if (len != self.data_offset - offset - 8 or len > l.maxAnchorBytes(capacity)) return error.InvalidAnchor;
             const bytes = try self.a.alloc(u8, @intCast(len));
             defer self.a.free(bytes);
-            if (try self.file.readPositionalAll(self.io, bytes, 8) != bytes.len) return error.CorruptLogTail;
-            _ = try l.Replay(capacity).fromAnchor(self.policy, bytes, trusted_anchor);
+            if (try self.file.readPositionalAll(self.io, bytes, offset + 8) != bytes.len) return error.CorruptLogTail;
+            if (!same(try anchorTrust(self.queue_id, bytes), trusted_anchor)) return error.AnchorMismatch;
+            _ = try l.Replay(capacity).fromAnchor(self.policy, bytes, try anchorTrust(null, bytes));
             self.pending_anchor = null;
         }
         /// Recover a rotated file only with the manifest's independently
         /// trusted anchor identity and high-water/head. Fence all live leases
         /// through a durable restart record before returning a usable handle.
         pub fn openSegment(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, trusted_anchor: w.Digest, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
+            return openSegmentImpl(a, io, dir, name, policy, null, trusted_anchor, min_seq, min_tick, expected_head);
+        }
+        pub fn openBoundSegment(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, queue: w.Digest, trusted_anchor: w.Digest, min_seq: u64, min_tick: u64, expected_head: w.Digest) !Self {
+            return openSegmentImpl(a, io, dir, name, policy, queue, trusted_anchor, min_seq, min_tick, expected_head);
+        }
+        fn openSegmentImpl(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, queue: ?w.Digest, trusted_anchor: w.Digest, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
             if (!safeName(name)) return error.UnsafePath;
             const file = try dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false });
             errdefer file.close(io);
             const st = try file.stat(io);
-            if (st.kind != .file or st.size < 8 or st.size > 8 + l.maxAnchorBytes(capacity) + l.max_records * l.record_bytes) return error.UnsafePath;
+            const offset: u64 = if (queue != null) queue_header_bytes else 0;
+            if (st.kind != .file or st.size < offset + 8 or st.size > offset + 8 + l.maxAnchorBytes(capacity) + l.max_records * l.record_bytes) return error.UnsafePath;
+            if (queue) |id| try verifyHeader(file, io, id);
             var len_bytes: [8]u8 = undefined;
-            if (try file.readPositionalAll(io, &len_bytes, 0) != len_bytes.len) return error.CorruptLogTail;
+            if (try file.readPositionalAll(io, &len_bytes, offset) != len_bytes.len) return error.CorruptLogTail;
             const len = std.mem.readInt(u64, &len_bytes, .little);
-            if (len == 0 or len > l.maxAnchorBytes(capacity) or len > st.size - 8) return error.InvalidAnchor;
-            const bytes = try a.alloc(u8, @intCast(st.size - 8));
+            if (len == 0 or len > l.maxAnchorBytes(capacity) or len > st.size - offset - 8) return error.InvalidAnchor;
+            const bytes = try a.alloc(u8, @intCast(st.size - offset - 8));
             defer a.free(bytes);
-            if (try file.readPositionalAll(io, bytes, 8) != bytes.len) return error.CorruptLogTail;
+            if (try file.readPositionalAll(io, bytes, offset + 8) != bytes.len) return error.CorruptLogTail;
             const at: usize = @intCast(len);
-            const state = try l.Replay(capacity).replaySegment(a, policy, bytes[0..at], trusted_anchor, bytes[at..], min_seq, min_tick, expected_head);
-            var self: Self = .{ .state = state, .a = a, .io = io, .file = file, .policy = policy, .data_offset = 8 + len };
+            if (!same(try anchorTrust(queue, bytes[0..at]), trusted_anchor)) return error.AnchorMismatch;
+            const state = try l.Replay(capacity).replaySegment(a, policy, bytes[0..at], try anchorTrust(null, bytes[0..at]), bytes[at..], min_seq, min_tick, expected_head);
+            var self: Self = .{ .state = state, .a = a, .io = io, .file = file, .policy = policy, .data_offset = offset + 8 + len, .queue_id = queue };
             try self.append(min_tick, .{ .restart = {} });
             return self;
+        }
+        /// Every authenticated adapter checks the actual durable queue binding,
+        /// not a caller-supplied identity alone. Legacy logs require explicit
+        /// migration, never a silent v2 compatibility fallback.
+        pub fn requireQueue(self: *const Self, expected: w.Digest) !void {
+            const queue = self.queue_id orelse return error.MissingQueueBinding;
+            if (!same(queue, expected)) return error.WrongCoordinator;
+            try verifyHeader(self.file, self.io, queue);
         }
         pub fn close(self: *Self) void {
             self.file.close(self.io);
@@ -132,6 +202,10 @@ pub fn LocalLog(comptime capacity: usize) type {
         }
         fn append(self: *Self, now: u64, event: l.Event) !void {
             try self.ensureHealthy();
+            if (self.queue_id) |id| self.requireQueue(id) catch |err| {
+                self.poisoned = true;
+                return err;
+            };
             const seq = std.math.add(u64, self.state.seq, 1) catch return error.LogSequence;
             const frame = try l.encode(seq, self.state.last_hash, now, self.policy, event);
             const next = try self.state.applied(self.a, self.policy, &frame);

@@ -26,7 +26,7 @@ fn run(comptime cap: usize) !void {
     const worker: r.Worker = .{ .id = c.keyIdFromPublicKey(key.public_key), .public_key = c.publicKeyB64(key.public_key) };
     const pins = [_]r.Worker{worker};
     const permit: w.LocalPermit = .{ .consent = true, .foreground_busy = false, .thermal_ok = true, .memory_fit = true, .peer = worker.id, .env = work0.env, .local_model = work0.model };
-    var state: l.Replay(cap) = .{};
+    var state: l.Replay(cap) = .{ .last_hash = try l.boundGenesis(queue) };
     var event_bytes: std.ArrayList(u8) = .empty;
     defer event_bytes.deinit(alloc);
     for (0..cap) |i| {
@@ -51,11 +51,12 @@ fn run(comptime cap: usize) !void {
         {
             const f = try tmp.dir.createFile(t.io, "log.bin", .{ .exclusive = true, .truncate = false });
             defer f.close(t.io);
+            try f.writeStreamingAll(t.io, &try s.boundHeader(queue));
             try f.writeStreamingAll(t.io, event_bytes.items);
             try f.sync(t.io);
         }
         var old = try d.Local(cap).open(alloc, t.io, path, policy, 0);
-        var new = try s.LocalLog(cap).open(alloc, t.io, tmp.dir, "log.bin", policy, state.seq, 0, state.last_hash);
+        var new = try s.LocalLog(cap).openBound(alloc, t.io, tmp.dir, "log.bin", policy, queue, state.seq, 0, state.last_hash);
         defer new.close();
         var challenges = [2]h.Challenges(1){
             try h.Challenges(1).initForTesting(queue, @splat(20)),

@@ -137,10 +137,10 @@ test "queue-bound producer commitments cannot share independent evidence across 
     const vs = [_]q.Validator{ validator(k0, 1), validator(k1, 2), validator(k2, 3), validator(k3, 1) };
     const queue1: w.Digest = @splat(20);
     const queue2: w.Digest = @splat(21);
-    var left = try log.LocalLog(1).create(alloc, t.io, tmp.dir, "one.bin", policy);
+    var left = try log.LocalLog(1).createBound(alloc, t.io, tmp.dir, "one.bin", policy, queue1);
     var left_open = true;
     defer if (left_open) left.close();
-    var right = try log.LocalLog(1).create(alloc, t.io, tmp.dir, "two.bin", policy);
+    var right = try log.LocalLog(1).createBound(alloc, t.io, tmp.dir, "two.bin", policy, queue2);
     defer right.close();
     _ = try left.add(work);
     _ = try right.add(work);
@@ -158,6 +158,7 @@ test "queue-bound producer commitments cannot share independent evidence across 
     try t.expectEqual(w.Submission.recorded_unverified, try signed_result.submit(1, &right, queue2, prefix, &.{vs[0].worker}, &b, 2));
     const p1 = try q.planFromLog(1, &left, queue1, prefix, &vs, work.digest(), @splat(5), @splat(6), 2);
     const p2 = try q.planFromLog(1, &right, queue2, prefix, &vs, work.digest(), @splat(5), @splat(6), 2);
+    try t.expectError(error.WrongCoordinator, q.planFromLog(1, &left, queue2, prefix, &vs, work.digest(), @splat(5), @splat(6), 2));
     try t.expect(!std.mem.eql(u8, &p1.producer_receipt, &p2.producer_receipt));
     try t.expect(!std.mem.eql(u8, &p1.producer_receipt, &q.producerCommitment(one.inner)));
     try t.expectEqual(q.logProducerCommitment(one), p1.producer_receipt);
@@ -187,7 +188,7 @@ test "queue-bound producer commitments cannot share independent evidence across 
     const saved_state = left.state;
     left.close();
     left_open = false;
-    left = try log.LocalLog(1).openSegment(alloc, t.io, tmp.dir, "three.bin", policy, trust, saved_state.seq, saved_state.book.last_tick, saved_state.last_hash);
+    left = try log.LocalLog(1).openBoundSegment(alloc, t.io, tmp.dir, "three.bin", policy, queue1, trust, saved_state.seq, saved_state.book.last_tick, saved_state.last_hash);
     left_open = true;
     const recovered = try q.planFromLog(1, &left, queue1, prefix, &vs, work.digest(), @splat(5), @splat(6), 2);
     try t.expectEqual(p1, recovered);

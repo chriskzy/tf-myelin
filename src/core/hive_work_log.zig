@@ -22,6 +22,15 @@ const Kind = enum(u8) { add = 1, claim = 2, submit = 3, restart = 4 };
 pub const Claim = struct { permit: w.LocalPermit, ttl: u64, expected: ?w.Lease };
 pub const Submit = struct { lease: w.Lease, result: w.Result, expected: w.Submission };
 pub const Event = union(Kind) { add: w.Work, claim: Claim, submit: Submit, restart: void };
+/// Nonzero domain-separated genesis commits the first record to the logical
+/// queue identity. Legacy unbound logs retain their original zero genesis.
+pub fn boundGenesis(queue: w.Digest) !w.Digest {
+    if (same(queue, zero)) return error.MissingQueueBinding;
+    var h = Sha.init(.{});
+    h.update("myelin.hive.bound-log-genesis.v1\x00");
+    h.update(&queue);
+    return h.finalResult();
+}
 fn same(a: w.Digest, b: w.Digest) bool {
     return std.crypto.timing_safe.eql(w.Digest, a, b);
 }
@@ -177,6 +186,10 @@ pub fn Replay(comptime capacity: usize) type {
         }
         pub fn replay(a: std.mem.Allocator, policy: w.Policy, bytes: []const u8, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
             const empty: Self = .{};
+            return empty.replayAfter(a, policy, bytes, min_seq, min_tick, expected_head);
+        }
+        pub fn replayBound(a: std.mem.Allocator, policy: w.Policy, queue: w.Digest, bytes: []const u8, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
+            const empty: Self = .{ .last_hash = try boundGenesis(queue) };
             return empty.replayAfter(a, policy, bytes, min_seq, min_tick, expected_head);
         }
         fn replayAfter(self: *const Self, a: std.mem.Allocator, policy: w.Policy, bytes: []const u8, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
