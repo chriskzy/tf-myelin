@@ -117,14 +117,24 @@ pub fn Book(comptime capacity: usize) type {
             if (now < self.last_tick) return error.ClockRewind;
             self.last_tick = now;
         }
-        pub fn add(self: *Self, work: Work, policy: Policy) !Digest {
+        pub const AddPlan = struct { key: Digest, is_new: bool };
+        /// Read-only preflight. Preserve validation-before-dedup and full-queue
+        /// refusal; the ordinary add remains the sole applying transition.
+        pub fn planAdd(self: *const Self, work: Work, policy: Policy) !AddPlan {
             try work.validate(policy);
             const key = work.digest();
-            if (self.find(key) != null) return key;
+            for (self.records[0..self.len]) |*record| {
+                if (std.mem.eql(u8, &record.key, &key)) return .{ .key = key, .is_new = false };
+            }
             if (self.len == capacity) return error.QueueFull;
-            self.records[self.len] = .{ .work = work, .key = key };
+            return .{ .key = key, .is_new = true };
+        }
+        pub fn add(self: *Self, work: Work, policy: Policy) !Digest {
+            const plan = try self.planAdd(work, policy);
+            if (!plan.is_new) return plan.key;
+            self.records[self.len] = .{ .work = work, .key = plan.key };
             self.len += 1;
-            return key;
+            return plan.key;
         }
         /// A versioned receipt adapter must never lease compatible work that
         /// cannot carry its authenticated result. Conservative refusal of a

@@ -241,10 +241,9 @@ pub fn LocalLog(comptime capacity: usize) type {
         }
         pub fn add(self: *Self, work: w.Work) !w.Digest {
             try self.ensureHealthy();
-            var proposed = self.state.book;
-            const key = try proposed.add(work, self.policy);
-            if (proposed.len != self.state.book.len) try self.append(0, .{ .add = work });
-            return key;
+            const plan = try self.state.book.planAdd(work, self.policy);
+            if (plan.is_new) try self.append(0, .{ .add = work });
+            return plan.key;
         }
         /// Validate the complete bounded batch in scratch state before writing.
         /// Exact ordinary frames remain independently replayable, but only the
@@ -263,9 +262,9 @@ pub fn LocalLog(comptime capacity: usize) type {
             var next = self.state;
             var used: usize = 0;
             for (works, 0..) |work, i| {
-                var proposed = next.book;
-                result.keys[i] = try proposed.add(work, self.policy);
-                if (proposed.len == next.book.len) continue;
+                const plan = try next.book.planAdd(work, self.policy);
+                result.keys[i] = plan.key;
+                if (!plan.is_new) continue;
                 const seq = std.math.add(u64, next.seq, 1) catch return error.LogSequence;
                 const frame = try l.encode(seq, next.last_hash, 0, self.policy, .{ .add = work });
                 next = try next.applied(self.a, self.policy, &frame);
