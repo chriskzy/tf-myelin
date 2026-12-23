@@ -11,6 +11,8 @@ const h = @import("hive_pull_auth.zig");
 const r = @import("hive_result_receipt.zig");
 const a = @import("hive_authenticated_log.zig");
 const q = @import("hive_result_quorum.zig");
+const response = @import("hive_owner_ack.zig");
+const crypto = @import("hive_crypto.zig");
 const Digest = w.Digest;
 const zero: Digest = @splat(0);
 const magic = "MYMAN1\x00\x00";
@@ -197,9 +199,42 @@ pub fn Owner(comptime cap: usize) type {
         pub fn claimBatch(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64) !BatchAck {
             try self.healthy();
             const credit = try self.requireProducerCredit();
+            return self.claimBatchConfigured(challenge_cap, challenges, permit, pins, envelope, now, credit);
+        }
+        fn claimBatchConfigured(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64, credit: w.ClaimCredit) !BatchAck {
             const accepted = try challenges.claimBatchLog(cap, &self.log, permit, pins, envelope, now, credit);
             try self.commitHead();
             return .{ .request = accepted.request, .claimed = accepted.claimed, .seq = self.manifest.seq, .head = self.manifest.head };
+        }
+        /// Transport-free signed v2 ACK. The trusted caller pins the owner
+        /// signing identity independently of the worker's request. Preflight
+        /// configuration, response size, and signing key before consuming the
+        /// worker's challenge. Claim frames and exact manifest are committed
+        /// before signing. Unknown reply after commit is NOT a rollback.
+        pub fn claimBatchSigned(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64, owner_id: Digest, pair: crypto.MLDSA65.KeyPair) ![response.envelope_bytes]u8 {
+            return self.claimBatchSignedWith(challenge_cap, challenges, permit, pins, envelope, now, owner_id, pair, response.signTrusted);
+        }
+        fn claimBatchSignedWith(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64, owner_id: Digest, pair: crypto.MLDSA65.KeyPair, comptime sign: anytype) ![response.envelope_bytes]u8 {
+            try self.healthy();
+            const credit = try self.requireProducerCredit();
+            if (response.envelope_bytes > self.log.policy.max_receipt_bytes) return error.TransferBudget;
+            var checked_pair = try response.validateSigner(owner_id, pair);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&checked_pair));
+            const committed = try self.claimBatchConfigured(challenge_cap, challenges, permit, pins, envelope, now, credit);
+            // This includes the exact unchanged-head/no-work case. If
+            // rechecking or signing fails here, the claim was already
+            // acknowledged locally: never retry the consumed nonce, remove
+            // its frame, or promise that no work was granted.
+            self.healthy() catch return error.PostCommitReplyUnknown;
+            const bytes = self.manifest.encode();
+            const receipt: response.Receipt = .{
+                .request = committed.request,
+                .owner = owner_id,
+                .request_digest = response.requestCommitment(envelope),
+                .stamp = .{ .seq = committed.seq, .tick = self.manifest.tick, .head = committed.head, .manifest_digest = bytes[hash_at..][0..32].* },
+                .claimed = committed.claimed,
+            };
+            return sign(receipt, checked_pair) catch return error.PostCommitReplyUnknown;
         }
         pub fn submit(self: *Self, prefix: []const u8, pins: []const r.Worker, envelope: []const u8, now: u64) !w.Submission {
             try self.healthy();
@@ -345,4 +380,72 @@ test "configured owner counts live older leases across model and environment whe
     try t.expect(ack.claimed.leases[0].?.epoch > lease1.epoch);
     try t.expect(!same(next_task, ack.claimed.leases[0].?.task));
     try t.expectEqual(before.seq + 1, ack.seq);
+}
+
+test "post-commit signing failure leaves durable grant and consumed nonce until expiry" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "signed-unknown.manifest" });
+    defer alloc.free(path);
+    const policy: w.Policy = .{ .enabled = true };
+    const queue: Digest = @splat(31);
+    const work: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = q.envelope_bytes };
+    var owner = try Owner(3).create(alloc, t.io, tmp.dir, path, "events.bin", policy, queue);
+    defer owner.close();
+    const id1 = try owner.add(work);
+    var other = work;
+    other.seed = 2;
+    _ = try owner.add(other);
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
+    const owner_key = try crypto.generateDeterministic(@splat(41));
+    const owner_id = crypto.keyIdFromPublicKey(owner_key.public_key);
+    const worker_key = try crypto.generateDeterministic(@splat(42));
+    const worker: r.Worker = .{ .id = crypto.keyIdFromPublicKey(worker_key.public_key), .public_key = crypto.publicKeyB64(worker_key.public_key) };
+    const pins = [_]r.Worker{worker};
+    const permit: w.LocalPermit = .{ .consent = true, .foreground_busy = false, .thermal_ok = true, .memory_fit = true, .local_model = work.model, .env = work.env, .peer = worker.id };
+    var challenges = try h.Challenges(1).initForTesting(queue, @splat(52));
+    defer challenges.deinit();
+    const challenge = try challenges.issue(policy, &pins, worker.id, 1, 10);
+    var req: h.BatchPull = .{ .pull = .{ .coordinator = queue, .nonce = challenge.nonce, .peer = worker.id, .env = work.env, .model = work.model, .ttl = 5 }, .count = 1 };
+    const signed = try h.signBatchPull(req, worker_key);
+    const before = owner.manifest;
+    const size = (try owner.log.file.stat(t.io)).size;
+    const Fault = struct {
+        fn sign(_: response.Receipt, _: crypto.MLDSA65.KeyPair) ![response.envelope_bytes]u8 {
+            return error.InjectedSigningFailure;
+        }
+    };
+    // Private test-only hook: actual configured owner, auth, durable claim,
+    // exact manifest readback; only the final signing operation fails.
+    try t.expectError(error.PostCommitReplyUnknown, owner.claimBatchSignedWith(1, &challenges, permit, &pins, &signed, 2, owner_id, owner_key, Fault.sign));
+    try t.expectEqual(before.seq + 1, owner.manifest.seq);
+    try t.expectEqual(size + l.record_bytes, (try owner.log.file.stat(t.io)).size);
+    const stored = try j.readPrivateCheckpoint(alloc, t.io, path);
+    defer alloc.free(stored);
+    try t.expectEqual(owner.manifest, try Manifest.decode(stored));
+    try t.expectEqual(w.CreditUse{ .live = 1, .receipt_bytes = work.receipt_bytes }, try owner.log.state.book.liveClaimCredit(worker.id, 2));
+    const committed = owner.manifest;
+    try t.expectError(error.StaleChallenge, owner.claimBatchSigned(1, &challenges, permit, &pins, &signed, 3, owner_id, owner_key));
+    const later = try challenges.issue(policy, &pins, worker.id, 3, 10);
+    req.pull.nonce = later.nonce;
+    const another = try h.signBatchPull(req, worker_key);
+    try t.expectError(error.ClaimCreditExhausted, owner.claimBatchSigned(1, &challenges, permit, &pins, &another, 3, owner_id, owner_key));
+    try t.expectEqual(committed, owner.manifest);
+    try t.expectEqual(size + l.record_bytes, (try owner.log.file.stat(t.io)).size);
+    // An explicit new request at exact expiry can receive the FIFO task
+    // under the next epoch. Nothing was automatically retransmitted.
+    const after_expiry = try challenges.issue(policy, &pins, worker.id, 7, 10);
+    req.pull.nonce = after_expiry.nonce;
+    const new_envelope = try h.signBatchPull(req, worker_key);
+    const ack = try owner.claimBatchSigned(1, &challenges, permit, &pins, &new_envelope, 7, owner_id, owner_key);
+    var verifier = try response.Verifier(1).init(.{ .id = owner_id, .public_key = crypto.publicKeyB64(owner_key.public_key) }, queue, worker.id, policy, null);
+    try verifier.begin(after_expiry, &new_envelope, 7);
+    const receipt = try verifier.verify(&ack, 7);
+    try t.expectEqual(id1, receipt.claimed.leases[0].?.task);
+    try t.expectEqual(@as(u64, 2), receipt.claimed.leases[0].?.epoch);
+    try t.expectEqual(committed.seq + 1, receipt.stamp.seq);
 }
