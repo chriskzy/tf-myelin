@@ -182,6 +182,9 @@ const checkpoint_magic = "MYWORK1\x00";
 pub const work_wire_bytes = 164;
 const record_wire_bytes = work_wire_bytes + 1 + 8 + 32 + 8 + 1 + 32 + 32;
 const header_wire_bytes = checkpoint_magic.len + 4 + 8;
+pub fn maxCheckpointBytes(comptime capacity: usize) usize {
+    return header_wire_bytes + capacity * record_wire_bytes + 32;
+}
 const Cursor = struct {
     bytes: []u8,
     at: usize = 0,
@@ -282,7 +285,15 @@ pub fn checkpoint(comptime capacity: usize, book: *const Book(capacity), a: std.
 /// survive for dedup; no submitted artifact is promoted. min_tick is the
 /// caller's trusted monotonic lower bound; hash alone cannot prevent rollback.
 pub fn restore(comptime capacity: usize, bytes: []const u8, policy: Policy, min_tick: u64) !Book(capacity) {
-    if (bytes.len < header_wire_bytes + 32 or bytes.len > header_wire_bytes + capacity * record_wire_bytes + 32) return error.InvalidCheckpoint;
+    return restoreImpl(capacity, bytes, policy, min_tick, true);
+}
+/// Preserve live lease identity only while validating a trusted segment anchor.
+/// A coordinator reopen must still journal a restart fence before serving work.
+pub fn restoreSegmentBase(comptime capacity: usize, bytes: []const u8, policy: Policy, min_tick: u64) !Book(capacity) {
+    return restoreImpl(capacity, bytes, policy, min_tick, false);
+}
+fn restoreImpl(comptime capacity: usize, bytes: []const u8, policy: Policy, min_tick: u64, fence: bool) !Book(capacity) {
+    if (bytes.len < header_wire_bytes + 32 or bytes.len > maxCheckpointBytes(capacity)) return error.InvalidCheckpoint;
     const payload = bytes[0 .. bytes.len - 32];
     var digest: Digest = undefined;
     Sha256.hash(payload, &digest, .{});
@@ -319,9 +330,11 @@ pub fn restore(comptime capacity: usize, bytes: []const u8, policy: Policy, min_
             },
             .leased => {
                 if (peer_zero or epoch == 0 or expires == 0 or has_result != 0 or !both_zero) return error.InvalidCheckpoint;
-                item.status = .queued;
-                item.peer = zero;
-                item.expires = 0;
+                if (fence) {
+                    item.status = .queued;
+                    item.peer = zero;
+                    item.expires = 0;
+                }
             },
             .submitted => {
                 if (peer_zero or epoch == 0 or expires == 0 or has_result != 1 or any_zero) return error.InvalidCheckpoint;

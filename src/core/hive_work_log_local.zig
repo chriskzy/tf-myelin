@@ -24,6 +24,8 @@ pub fn LocalLog(comptime capacity: usize) type {
         io: Io,
         file: Io.File,
         poisoned: bool = false,
+        data_offset: u64 = 0,
+        pending_anchor: ?w.Digest = null,
 
         pub fn create(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy) !Self {
             if (!safeName(name)) return error.UnsafePath;
@@ -49,22 +51,95 @@ pub fn LocalLog(comptime capacity: usize) type {
             try self.append(min_tick, .{ .restart = {} });
             return self;
         }
+        /// Prepare a new private, exclusive segment file and freeze this
+        /// coordinator until an independently stored manifest names its exact
+        /// anchor digest. The old file is retained; no acknowledged data is
+        /// deleted. This is not an atomic power-loss-safe manifest protocol.
+        pub fn prepareRotation(self: *Self, dir: Io.Dir, name: []const u8) !w.Digest {
+            try self.ensureHealthy();
+            if (!safeName(name)) return error.UnsafePath;
+            const bytes = try self.state.anchor(self.a, self.policy);
+            defer self.a.free(bytes);
+            const trust = bytes[bytes.len - 32 ..][0..32].*;
+            const state = try l.Replay(capacity).fromAnchor(self.policy, bytes, trust);
+            const old_stat = try self.file.stat(self.io);
+            const old_end = self.data_offset + (self.state.seq - self.state.base_seq) * l.record_bytes;
+            if (old_stat.kind != .file or old_stat.size != old_end) {
+                self.poisoned = true;
+                return error.LogSizeChanged;
+            }
+            const file = try dir.createFile(self.io, name, .{ .read = true, .exclusive = true, .truncate = false, .permissions = permissions() });
+            errdefer file.close(self.io);
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, @intCast(bytes.len), .little);
+            try file.writePositionalAll(self.io, &length, 0);
+            try file.writePositionalAll(self.io, bytes, length.len);
+            try file.sync(self.io);
+            self.file.close(self.io);
+            self.file = file;
+            self.state = state;
+            self.data_offset = length.len + bytes.len;
+            self.pending_anchor = trust;
+            return trust;
+        }
+        /// Only after the caller atomically persists the trusted segment
+        /// identity/anchor externally. A mismatch never unfreezes the queue.
+        pub fn activatePrepared(self: *Self, trusted_anchor: w.Digest) !void {
+            if (self.poisoned) return error.PoisonedLog;
+            const expected = self.pending_anchor orelse return error.NoPendingRotation;
+            if (!std.crypto.timing_safe.eql(w.Digest, expected, trusted_anchor)) return error.AnchorMismatch;
+            const st = try self.file.stat(self.io);
+            if (st.kind != .file or st.size != self.data_offset or self.data_offset < 8) return error.LogSizeChanged;
+            var length: [8]u8 = undefined;
+            if (try self.file.readPositionalAll(self.io, &length, 0) != length.len) return error.CorruptLogTail;
+            const len = std.mem.readInt(u64, &length, .little);
+            if (len != self.data_offset - 8 or len > l.maxAnchorBytes(capacity)) return error.InvalidAnchor;
+            const bytes = try self.a.alloc(u8, @intCast(len));
+            defer self.a.free(bytes);
+            if (try self.file.readPositionalAll(self.io, bytes, 8) != bytes.len) return error.CorruptLogTail;
+            _ = try l.Replay(capacity).fromAnchor(self.policy, bytes, trusted_anchor);
+            self.pending_anchor = null;
+        }
+        /// Recover a rotated file only with the manifest's independently
+        /// trusted anchor identity and high-water/head. Fence all live leases
+        /// through a durable restart record before returning a usable handle.
+        pub fn openSegment(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8, policy: w.Policy, trusted_anchor: w.Digest, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
+            if (!safeName(name)) return error.UnsafePath;
+            const file = try dir.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false });
+            errdefer file.close(io);
+            const st = try file.stat(io);
+            if (st.kind != .file or st.size < 8 or st.size > 8 + l.maxAnchorBytes(capacity) + l.max_records * l.record_bytes) return error.UnsafePath;
+            var len_bytes: [8]u8 = undefined;
+            if (try file.readPositionalAll(io, &len_bytes, 0) != len_bytes.len) return error.CorruptLogTail;
+            const len = std.mem.readInt(u64, &len_bytes, .little);
+            if (len == 0 or len > l.maxAnchorBytes(capacity) or len > st.size - 8) return error.InvalidAnchor;
+            const bytes = try a.alloc(u8, @intCast(st.size - 8));
+            defer a.free(bytes);
+            if (try file.readPositionalAll(io, bytes, 8) != bytes.len) return error.CorruptLogTail;
+            const at: usize = @intCast(len);
+            const state = try l.Replay(capacity).replaySegment(a, policy, bytes[0..at], trusted_anchor, bytes[at..], min_seq, min_tick, expected_head);
+            var self: Self = .{ .state = state, .a = a, .io = io, .file = file, .policy = policy, .data_offset = 8 + len };
+            try self.append(min_tick, .{ .restart = {} });
+            return self;
+        }
         pub fn close(self: *Self) void {
             self.file.close(self.io);
             self.poisoned = true;
         }
         fn ensureHealthy(self: *const Self) !void {
             if (self.poisoned) return error.PoisonedLog;
+            if (self.pending_anchor != null) return error.RotationPending;
         }
         fn append(self: *Self, now: u64, event: l.Event) !void {
             try self.ensureHealthy();
-            const frame = try l.encode(self.state.seq + 1, self.state.last_hash, now, self.policy, event);
+            const seq = std.math.add(u64, self.state.seq, 1) catch return error.LogSequence;
+            const frame = try l.encode(seq, self.state.last_hash, now, self.policy, event);
             const next = try self.state.applied(self.a, self.policy, &frame);
             const st = self.file.stat(self.io) catch |err| {
                 self.poisoned = true;
                 return err;
             };
-            const offset = self.state.seq * l.record_bytes;
+            const offset = self.data_offset + (self.state.seq - self.state.base_seq) * l.record_bytes;
             if (st.kind != .file or st.size != offset) {
                 self.poisoned = true;
                 return error.LogSizeChanged;

@@ -8,6 +8,12 @@ const w = @import("hive_work_protocol.zig");
 const Sha = std.crypto.hash.sha2.Sha256;
 const zero: w.Digest = @splat(0);
 const domain = "myelin.hive.work-log.v1\x00";
+const anchor_domain = "myelin.hive.work-log-anchor.v1\x00";
+const anchor_magic = "MYANCH1\x00";
+const anchor_header = 8 + 8 + 32 + 32;
+pub fn maxAnchorBytes(comptime capacity: usize) usize {
+    return anchor_header + w.maxCheckpointBytes(capacity) + 32;
+}
 pub const payload_bytes = 164;
 pub const record_bytes = 1 + 1 + 8 + 32 + 8 + 32 + payload_bytes + 32;
 const payload_at = 82;
@@ -132,12 +138,17 @@ pub fn Replay(comptime capacity: usize) type {
         const Self = @This();
         book: w.Book(capacity) = .{},
         seq: u64 = 0,
+        base_seq: u64 = 0,
+        policy_hash: w.Digest = zero,
         last_hash: w.Digest = zero,
         /// Prepare and validate the exact next record. Caller must persist and
         /// sync bytes before adopting proposed. Mutating current state first is unsafe.
         pub fn applied(self: *const Self, a: std.mem.Allocator, policy: w.Policy, bytes: []const u8) !Self {
             const rec = try decode(bytes, policy);
-            if (self.seq >= max_records or rec.seq != self.seq + 1 or !same(rec.previous, self.last_hash)) return error.LogSequence;
+            const policy_hash = policyDigest(policy);
+            if (self.seq != 0 and !same(self.policy_hash, policy_hash)) return error.LogPolicyMismatch;
+            const following = std.math.add(u64, self.seq, 1) catch return error.LogSequence;
+            if (self.seq < self.base_seq or self.seq - self.base_seq >= max_records or rec.seq != following or !same(rec.previous, self.last_hash)) return error.LogSequence;
             var next = self.*;
             switch (rec.event) {
                 .add => |work| {
@@ -160,17 +171,67 @@ pub fn Replay(comptime capacity: usize) type {
                 },
             }
             next.seq = rec.seq;
+            next.policy_hash = policy_hash;
             next.last_hash = rec.hash;
             return next;
         }
         pub fn replay(a: std.mem.Allocator, policy: w.Policy, bytes: []const u8, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
+            const empty: Self = .{};
+            return empty.replayAfter(a, policy, bytes, min_seq, min_tick, expected_head);
+        }
+        fn replayAfter(self: *const Self, a: std.mem.Allocator, policy: w.Policy, bytes: []const u8, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
             if (bytes.len % record_bytes != 0 or bytes.len / record_bytes > max_records) return error.CorruptLogTail;
-            var out: Self = .{};
+            var out = self.*;
             var pos: usize = 0;
             while (pos < bytes.len) : (pos += record_bytes) out = try out.applied(a, policy, bytes[pos..][0..record_bytes]);
             if (out.seq < min_seq or out.book.last_tick < min_tick) return error.LogRollback;
             if (expected_head) |head| if (!same(head, out.last_hash)) return error.LogHeadMismatch;
             return out;
         }
+        /// A private immutable segment anchor binds the exact live state to its
+        /// previous event sequence and hash, under the unchanged policy. The
+        /// digest must be stored by a trusted caller separately from the bytes.
+        /// Creating an anchor never fences leases or deletes old log records.
+        pub fn anchor(self: *const Self, a: std.mem.Allocator, policy: w.Policy) ![]u8 {
+            if (self.seq == 0 or self.seq < self.base_seq or same(self.last_hash, zero)) return error.InvalidAnchor;
+            if (!same(self.policy_hash, policyDigest(policy))) return error.LogPolicyMismatch;
+            const snapshot = try w.checkpoint(capacity, &self.book, a);
+            defer a.free(snapshot);
+            const bytes = try a.alloc(u8, anchor_header + snapshot.len + 32);
+            errdefer a.free(bytes);
+            @memcpy(bytes[0..8], anchor_magic);
+            std.mem.writeInt(u64, bytes[8..16], self.seq, .little);
+            @memcpy(bytes[16..48], &self.last_hash);
+            @memcpy(bytes[48..80], &policyDigest(policy));
+            @memcpy(bytes[anchor_header..][0..snapshot.len], snapshot);
+            @memcpy(bytes[bytes.len - 32 ..], &anchorDigest(bytes[0 .. bytes.len - 32]));
+            return bytes;
+        }
+        /// Validate the immutable base against an independently trusted exact
+        /// digest. An anchor's embedded digest is not trusted authentication.
+        /// This preserves live lease identity during replay; open/restart still
+        /// must fence outstanding leases before any external acknowledgement.
+        pub fn fromAnchor(policy: w.Policy, bytes: []const u8, trusted_anchor: w.Digest) !Self {
+            if (bytes.len < anchor_header + 32 or bytes.len > maxAnchorBytes(capacity) or !std.mem.eql(u8, bytes[0..8], anchor_magic)) return error.InvalidAnchor;
+            const hash = anchorDigest(bytes[0 .. bytes.len - 32]);
+            if (!same(hash, trusted_anchor) or !same(hash, bytes[bytes.len - 32 ..][0..32].*)) return error.AnchorMismatch;
+            if (!same(bytes[48..80].*, policyDigest(policy))) return error.LogPolicyMismatch;
+            const seq = std.mem.readInt(u64, bytes[8..16], .little);
+            const last_hash = bytes[16..48].*;
+            if (seq == 0 or same(last_hash, zero)) return error.InvalidAnchor;
+            const snapshot = bytes[anchor_header .. bytes.len - 32];
+            const book = try w.restoreSegmentBase(capacity, snapshot, policy, 0);
+            return .{ .book = book, .seq = seq, .base_seq = seq, .policy_hash = policyDigest(policy), .last_hash = last_hash };
+        }
+        pub fn replaySegment(a: std.mem.Allocator, policy: w.Policy, anchor_bytes: []const u8, trusted_anchor: w.Digest, records: []const u8, min_seq: u64, min_tick: u64, expected_head: ?w.Digest) !Self {
+            const base = try fromAnchor(policy, anchor_bytes, trusted_anchor);
+            return base.replayAfter(a, policy, records, min_seq, min_tick, expected_head);
+        }
     };
+}
+fn anchorDigest(bytes: []const u8) w.Digest {
+    var h = Sha.init(.{});
+    h.update(anchor_domain);
+    h.update(bytes);
+    return h.finalResult();
 }
