@@ -175,19 +175,26 @@ pub fn Challenges(comptime capacity: usize) type {
             const ttl = try self.consume(policy, permit, workers, envelope, now);
             return local.claim(policy, permit, now, ttl);
         }
-        /// Same single-use authentication, now applied to the synced event log.
-        /// A trusted owner binds this logical queue and challenge issuer in its
-        /// local manifest; no network participant can choose the storage handle.
+        /// Trusted legacy local-log operation; NOT an owner-facing transport
+        /// endpoint. It preserves existing direct local caller behavior.
         pub fn claimLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
-            return self.claimLogWithCredit(work_capacity, local, permit, workers, envelope, now, null);
+            const ttl = try self.authorizeLog(work_capacity, local, permit, workers, envelope, now);
+            return local.claim(permit, now, ttl);
         }
-        pub fn claimLogWithCredit(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64, credit: ?w.ClaimCredit) !?w.Lease {
+        /// The owner-facing primitive requires a concrete credit limit:
+        /// there is no null/unlimited branch on this route. The trusted
+        /// owner must durably acknowledge the manifest before replying.
+        pub fn claimLogWithCredit(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64, credit: w.ClaimCredit) !?w.Lease {
+            const ttl = try self.authorizeLog(work_capacity, local, permit, workers, envelope, now);
+            return local.claimWithCredit(permit, now, ttl, credit);
+        }
+        fn authorizeLog(self: *Self, comptime work_capacity: usize, local: *log_storage.LocalLog(work_capacity), permit: w.LocalPermit, workers: []const r.Worker, envelope: []const u8, now: u64) !u64 {
             try local.requireQueue(self.coordinator);
             const ttl = try self.consume(local.policy, permit, workers, envelope, now);
             // Every signed assignment must also fit a compact independent
             // validator receipt; an unreviewable job is refused before a lease.
             try local.state.book.requireReceiptFloor(local.policy, permit, @max(log_receipt.envelope_bytes, quorum.envelope_bytes));
-            return if (credit) |limit| local.claimWithCredit(permit, now, ttl, limit) else local.claim(permit, now, ttl);
+            return ttl;
         }
         /// Trusted owner adapter must commit its manifest before exposing the
         /// result. One shared challenge book for both wire versions.

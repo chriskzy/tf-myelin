@@ -58,6 +58,7 @@ test "manifest owner durably acknowledges signed work and rotates/reopens under 
     defer challenges.deinit();
     const challenge = try challenges.issue(policy, &pins, pins[0].id, 1, 10);
     const pull = try h.signPull(.{ .coordinator = queue, .nonce = challenge.nonce, .peer = pins[0].id, .env = work.env, .model = work.model, .ttl = 20 }, key);
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
     const lease = (try owner.claim(1, &challenges, permit(pins[0].id), &pins, &pull, 2)).?;
     try t.expectEqual(@as(u64, 2), owner.manifest.seq);
     const signed = try a.sign(.{ .queue = queue, .inner = .{ .lease = lease, .result = .{ .artifact = @splat(8), .evidence = @splat(9) } } }, key);
@@ -73,6 +74,9 @@ test "manifest owner durably acknowledges signed work and rotates/reopens under 
     try t.expectEqual(@as(u64, 3), owner.manifest.seq);
     try t.expectEqualStrings("two.bin", owner.manifest.name());
     try t.expect(owner.log.pending_anchor == null);
+    try t.expect(owner.producer_credit != null);
+    try t.expectEqual(w.ClaimCredit{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes }, owner.producer_credit.?);
+    try t.expectError(error.ClaimCreditAlreadyConfigured, owner.configureProducerCredit(.{ .max_live = 2, .max_receipt_bytes = 2 * work.receipt_bytes }));
     try t.expectEqual(w.Submission.duplicate, try owner.submit(prefix, &pins, &signed, 4));
     const before = owner.manifest;
     owner.close();
@@ -262,7 +266,7 @@ test "batch acknowledgement has exact restart fence and incomplete manifest refu
     try t.expectEqual(before, try m.Manifest.decode(stored));
 }
 
-test "opt-in owner v1 and signed v2 count share producer credit and manifest acknowledgement" {
+test "mandatory owner v1 and signed v2 count share producer credit and manifest acknowledgement" {
     const alloc = t.allocator;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -288,15 +292,28 @@ test "opt-in owner v1 and signed v2 count share producer credit and manifest ack
     defer challenges.deinit();
     const first = try challenges.issue(policy, &pins, p.peer, 1, 10);
     var request: h.Pull = .{ .coordinator = queue, .nonce = first.nonce, .peer = p.peer, .env = p.env, .model = p.local_model, .ttl = 20 };
-    const legacy = (try owner.claim(1, &challenges, p, &pins, &try h.signPull(request, key), 1)).?;
+    const first_pull = try h.signPull(request, key);
+    const first_batch = try h.signBatchPull(.{ .pull = request, .count = 1 }, key);
+    const unconfigured_manifest = owner.manifest;
+    const unconfigured_size = (try owner.log.file.stat(t.io)).size;
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claim(1, &challenges, p, &pins, &first_pull, 1));
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatch(1, &challenges, p, &pins, &first_batch, 1));
+    try t.expectEqual(unconfigured_manifest, owner.manifest);
+    try t.expectEqual(unconfigured_size, (try owner.log.file.stat(t.io)).size);
+    const unconfigured_bytes = try j.readPrivateCheckpoint(alloc, t.io, path);
+    defer alloc.free(unconfigured_bytes);
+    try t.expectEqualSlices(u8, &unconfigured_manifest.encode(), unconfigured_bytes);
+    try t.expectError(error.InvalidClaimCredit, owner.configureProducerCredit(.{ .max_live = 0, .max_receipt_bytes = work.receipt_bytes }));
+    try t.expectError(error.InvalidClaimCredit, owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = 0 }));
+    try owner.configureProducerCredit(.{ .max_live = 3, .max_receipt_bytes = 3 * work.receipt_bytes });
+    // No-configuration refusals did not consume the same signed nonce.
+    const legacy = (try owner.claim(1, &challenges, p, &pins, &first_pull, 1)).?;
     try t.expectEqual(ids[0], legacy.task);
     const second = try challenges.issue(policy, &pins, p.peer, 2, 10);
     request.nonce = second.nonce;
     const triple: h.BatchPull = .{ .pull = request, .count = 3 };
     const signed_triple = try h.signBatchPull(triple, key);
     try t.expectEqual(@as(usize, 3479), signed_triple.len);
-    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatch(1, &challenges, p, &pins, &signed_triple, 2));
-    try owner.configureProducerCredit(.{ .max_live = 3, .max_receipt_bytes = 3 * work.receipt_bytes });
     try t.expectError(error.ClaimCreditAlreadyConfigured, owner.configureProducerCredit(.{ .max_live = 4, .max_receipt_bytes = 4 * work.receipt_bytes }));
     var bad = signed_triple;
     bad[h.payload_bytes] = 2;
@@ -354,9 +371,35 @@ test "opt-in owner v1 and signed v2 count share producer credit and manifest ack
     live = true;
     try t.expectEqual(prior.seq + 1, owner.manifest.seq);
     try t.expect(owner.producer_credit == null);
-    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatch(1, &challenges, p, &pins, &signed_pair, 5));
-    try owner.configureProducerCredit(.{ .max_live = 3, .max_receipt_bytes = 3 * work.receipt_bytes });
-    try t.expectEqual(w.CreditUse{}, try owner.log.state.book.liveClaimCredit(p.peer, 5));
+    // Restart fences previous grants. Fresh challenge still cannot admit
+    // either wire version without a trusted startup configuration.
+    const before_reconfigure = owner.manifest;
+    const before_reconfigure_size = (try owner.log.file.stat(t.io)).size;
+    const sixth = try challenges.issue(policy, &pins, p.peer, 6, 10);
+    request.nonce = sixth.nonce;
+    const after_restart_pull = try h.signPull(request, key);
+    const after_restart_pair = try h.signBatchPull(.{ .pull = request, .count = 2 }, key);
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claim(1, &challenges, p, &pins, &after_restart_pull, 6));
+    try t.expectError(error.ClaimCreditNotConfigured, owner.claimBatch(1, &challenges, p, &pins, &after_restart_pair, 6));
+    try t.expectEqual(before_reconfigure, owner.manifest);
+    try t.expectEqual(before_reconfigure_size, (try owner.log.file.stat(t.io)).size);
+    const reopened_bytes = try j.readPrivateCheckpoint(alloc, t.io, path);
+    defer alloc.free(reopened_bytes);
+    try t.expectEqualSlices(u8, &before_reconfigure.encode(), reopened_bytes);
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
+    try t.expectEqual(w.CreditUse{}, try owner.log.state.book.liveClaimCredit(p.peer, 6));
+    // Lower trusted cap refuses the whole two-grant prefix, after restart.
+    // The repeated configuration-refusal nonce remained live.
+    try t.expectError(error.ClaimCreditExhausted, owner.claimBatch(1, &challenges, p, &pins, &after_restart_pair, 6));
+    try t.expectEqual(before_reconfigure, owner.manifest);
+    try t.expectEqual(before_reconfigure_size, (try owner.log.file.stat(t.io)).size);
+    try t.expectError(error.StaleChallenge, owner.claim(1, &challenges, p, &pins, &after_restart_pull, 6));
+    const seventh = try challenges.issue(policy, &pins, p.peer, 7, 10);
+    request.nonce = seventh.nonce;
+    const ack_after_restart = try owner.claimBatch(1, &challenges, p, &pins, &try h.signBatchPull(.{ .pull = request, .count = 1 }, key), 7);
+    try t.expectEqual(@as(usize, 1), ack_after_restart.claimed.len);
+    try t.expectEqual(before_reconfigure.seq + 1, ack_after_restart.seq);
+    try t.expectEqual(ack_after_restart.head, owner.manifest.head);
 }
 
 test "synced producer batch without owner manifest acknowledgement refuses old trusted head" {

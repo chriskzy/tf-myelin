@@ -85,8 +85,10 @@ pub fn Owner(comptime cap: usize) type {
         manifest: Manifest,
         path: []const u8,
         dir: std.Io.Dir,
-        // Trusted owner configuration, disabled by default. On reopen the
-        // caller must explicitly configure again before admitting v2 pulls.
+        // Trusted owner configuration is deliberately not durable. On every
+        // create/reopen, both signed claim versions refuse until the owner
+        // explicitly installs its limits. The legacy manifest format remains
+        // unchanged; missing startup configuration cannot become unlimited.
         producer_credit: ?w.ClaimCredit = null,
 
         fn readExact(self: *const Self) !void {
@@ -174,21 +176,27 @@ pub fn Owner(comptime cap: usize) type {
         }
         pub fn claim(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
             try self.healthy();
-            const lease = try challenges.claimLogWithCredit(cap, &self.log, permit, pins, envelope, now, self.producer_credit);
+            const credit = try self.requireProducerCredit();
+            const lease = try challenges.claimLogWithCredit(cap, &self.log, permit, pins, envelope, now, credit);
             try self.commitHead();
             return lease;
         }
-        /// One trusted configuration for every v1 and v2 claim on this
-        /// serialized owner. Cannot change or disable it on a live handle.
+        /// The trusted local startup caller must configure before routing
+        /// *either* signed claim version to this serialized owner. Cannot
+        /// change or disable the limits on a live handle. This is an
+        /// in-process trust boundary, not a transport or persisted policy.
         pub fn configureProducerCredit(self: *Self, credit: w.ClaimCredit) !void {
             try self.healthy();
             if (credit.max_live == 0 or credit.max_receipt_bytes == 0) return error.InvalidClaimCredit;
             if (self.producer_credit != null) return error.ClaimCreditAlreadyConfigured;
             self.producer_credit = credit;
         }
+        fn requireProducerCredit(self: *const Self) !w.ClaimCredit {
+            return self.producer_credit orelse return error.ClaimCreditNotConfigured;
+        }
         pub fn claimBatch(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64) !BatchAck {
             try self.healthy();
-            const credit = self.producer_credit orelse return error.ClaimCreditNotConfigured;
+            const credit = try self.requireProducerCredit();
             const accepted = try challenges.claimBatchLog(cap, &self.log, permit, pins, envelope, now, credit);
             try self.commitHead();
             return .{ .request = accepted.request, .claimed = accepted.claimed, .seq = self.manifest.seq, .head = self.manifest.head };
@@ -258,4 +266,83 @@ test "manifest canonical padding and format marker reject recomputed hashes" {
     bytes[40] = 1;
     @memcpy(bytes[hash_at..], &digest(bytes[0..hash_at]));
     try t.expectError(error.InvalidManifest, Manifest.decode(&bytes));
+}
+
+test "configured owner counts live older leases across model and environment when limit is lower than use" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const c = @import("hive_crypto.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "migrated.bin" });
+    defer alloc.free(path);
+    const policy: w.Policy = .{ .enabled = true };
+    const queue: Digest = @splat(31);
+    const work: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = q.envelope_bytes };
+    var other = work;
+    other.env = @splat(8);
+    other.model = @splat(9);
+    other.seed = 2;
+    var fresh = work;
+    fresh.seed = 3;
+    var owner = try Owner(4).create(alloc, t.io, tmp.dir, path, "one.bin", policy, queue);
+    defer owner.close();
+    _ = try owner.add(work);
+    _ = try owner.add(other);
+    const next_task = try owner.add(fresh);
+    const key = try c.generateDeterministic(@splat(1));
+    const pin: r.Worker = .{ .id = c.keyIdFromPublicKey(key.public_key), .public_key = c.publicKeyB64(key.public_key) };
+    const pins = [_]r.Worker{pin};
+    const permit: w.LocalPermit = .{ .consent = true, .foreground_busy = false, .thermal_ok = true, .memory_fit = true, .local_model = work.model, .env = work.env, .peer = pin.id };
+    var other_permit = permit;
+    other_permit.env = other.env;
+    other_permit.local_model = other.model;
+    var challenges = try h.Challenges(1).initForTesting(queue, @splat(51));
+    defer challenges.deinit();
+
+    // Test-only migration fixture: write two genuine old, uncapped signed
+    // local-log grants and acknowledge their heads, reproducing the
+    // historical owner behavior. Not an alternate public owner route.
+    const ch1 = try challenges.issue(policy, &pins, pin.id, 1, 10);
+    const pull1: h.Pull = .{ .coordinator = queue, .nonce = ch1.nonce, .peer = pin.id, .env = work.env, .model = work.model, .ttl = 10 };
+    const lease1 = (try challenges.claimLog(4, &owner.log, permit, &pins, &try h.signPull(pull1, key), 1)).?;
+    try owner.commitHead();
+    const ch2 = try challenges.issue(policy, &pins, pin.id, 2, 10);
+    const pull2: h.Pull = .{ .coordinator = queue, .nonce = ch2.nonce, .peer = pin.id, .env = other.env, .model = other.model, .ttl = 10 };
+    const lease2 = (try challenges.claimLog(4, &owner.log, other_permit, &pins, &try h.signPull(pull2, key), 2)).?;
+    try owner.commitHead();
+    try t.expectEqual(work.digest(), lease1.task);
+    try t.expectEqual(other.digest(), lease2.task);
+    try t.expectEqual(w.CreditUse{ .live = 2, .receipt_bytes = 2 * work.receipt_bytes }, try owner.log.state.book.liveClaimCredit(pin.id, 3));
+    const before = owner.manifest;
+    const size = (try owner.log.file.stat(t.io)).size;
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
+    const ch3 = try challenges.issue(policy, &pins, pin.id, 3, 10);
+    var request: h.Pull = pull1;
+    request.nonce = ch3.nonce;
+    try t.expectError(error.ClaimCreditExhausted, owner.claim(1, &challenges, permit, &pins, &try h.signPull(request, key), 3));
+    const ch4 = try challenges.issue(policy, &pins, pin.id, 4, 10);
+    request.nonce = ch4.nonce;
+    try t.expectError(error.ClaimCreditExhausted, owner.claimBatch(1, &challenges, permit, &pins, &try h.signBatchPull(.{ .pull = request, .count = 1 }, key), 4));
+    try t.expectEqual(before, owner.manifest);
+    try t.expectEqual(size, (try owner.log.file.stat(t.io)).size);
+    // At exact expiry of the first grant, the surviving *different* model
+    // still consumes the only slot. It is not a per-model credit cap.
+    const ch5 = try challenges.issue(policy, &pins, pin.id, lease1.expires, 10);
+    request.nonce = ch5.nonce;
+    try t.expectError(error.ClaimCreditExhausted, owner.claim(1, &challenges, permit, &pins, &try h.signPull(request, key), lease1.expires));
+    try t.expectEqual(before, owner.manifest);
+    try t.expectEqual(size, (try owner.log.file.stat(t.io)).size);
+    // Once both old leases expire, FIFO retry of the first task is allowed.
+    // No work is skipped to prefer a newly queued task.
+    const ch6 = try challenges.issue(policy, &pins, pin.id, lease2.expires, 10);
+    request.nonce = ch6.nonce;
+    const ack = try owner.claimBatch(1, &challenges, permit, &pins, &try h.signBatchPull(.{ .pull = request, .count = 1 }, key), lease2.expires);
+    try t.expectEqual(@as(usize, 1), ack.claimed.len);
+    try t.expectEqual(lease1.task, ack.claimed.leases[0].?.task);
+    try t.expect(ack.claimed.leases[0].?.epoch > lease1.epoch);
+    try t.expect(!same(next_task, ack.claimed.leases[0].?.task));
+    try t.expectEqual(before.seq + 1, ack.seq);
 }
