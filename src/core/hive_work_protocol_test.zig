@@ -204,3 +204,32 @@ test "no-effect durable polls keep in-process monotonic clock without rewriting 
     _ = try local.submit(first, result, 70);
     try t.expectError(error.ClockRewind, local.submit(first, result, 69));
 }
+
+test "read-only add plan matches exact canonical mutation and error precedence" {
+    const p: w.Policy = .{ .enabled = true };
+    var book: w.Book(2) = .{};
+    const before = try w.checkpoint(2, &book, t.allocator);
+    defer t.allocator.free(before);
+    const first = try book.planAdd(work(), p);
+    try t.expect(first.is_new);
+    try t.expectEqual(work().digest(), first.key);
+    const after_plan = try w.checkpoint(2, &book, t.allocator);
+    defer t.allocator.free(after_plan);
+    try t.expectEqualSlices(u8, before, after_plan);
+    try t.expectEqual(first.key, try book.add(work(), p));
+    var second = work();
+    second.seed = 2;
+    try t.expect((try book.planAdd(second, p)).is_new);
+    _ = try book.add(second, p);
+    try t.expectEqual(@as(usize, 2), book.len);
+    const duplicate = try book.planAdd(work(), p);
+    try t.expect(!duplicate.is_new);
+    try t.expectEqual(first.key, duplicate.key);
+    var third = work();
+    third.seed = 3;
+    try t.expectError(error.QueueFull, book.planAdd(third, p));
+    var stricter = p;
+    stricter.max_lanes = 1;
+    try t.expectError(error.InvalidShape, book.planAdd(work(), stricter));
+    try t.expectEqual(@as(usize, 2), book.len);
+}
