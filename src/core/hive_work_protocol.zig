@@ -104,14 +104,34 @@ const Record = struct {
 pub fn Book(comptime capacity: usize) type {
     return struct {
         const Self = @This();
+        const slot_count = @max(1, capacity * 2);
         records: [capacity]Record = undefined,
+        // Derived, non-wire index: zero means empty, otherwise record index + 1.
+        // Records are append-only and selection is still in admission order.
+        index_slots: [slot_count]usize = @splat(0),
         len: usize = 0,
         last_tick: u64 = 0,
-        fn find(self: *Self, key: Digest) ?*Record {
-            for (self.records[0..self.len]) |*r| {
-                if (std.mem.eql(u8, &r.key, &key)) return r;
+        const Location = struct { slot: usize, record: ?usize };
+        fn locate(self: *const Self, key: Digest) Location {
+            var slot: usize = @intCast(std.mem.readInt(u64, key[0..8], .little) % slot_count);
+            for (0..slot_count) |_| {
+                const entry = self.index_slots[slot];
+                if (entry == 0) return .{ .slot = slot, .record = null };
+                const index = entry - 1;
+                std.debug.assert(index < self.len);
+                if (std.mem.eql(u8, &self.records[index].key, &key))
+                    return .{ .slot = slot, .record = index };
+                slot = if (slot + 1 == slot_count) 0 else slot + 1;
             }
-            return null;
+            // At most capacity entries in a table of twice that size.
+            unreachable;
+        }
+        fn appendRecord(self: *Self, record: Record) void {
+            const loc = self.locate(record.key);
+            std.debug.assert(loc.record == null and self.len < capacity);
+            self.records[self.len] = record;
+            self.index_slots[loc.slot] = self.len + 1;
+            self.len += 1;
         }
         fn advance(self: *Self, now: u64) !void {
             if (now < self.last_tick) return error.ClockRewind;
@@ -123,17 +143,14 @@ pub fn Book(comptime capacity: usize) type {
         pub fn planAdd(self: *const Self, work: Work, policy: Policy) !AddPlan {
             try work.validate(policy);
             const key = work.digest();
-            for (self.records[0..self.len]) |*record| {
-                if (std.mem.eql(u8, &record.key, &key)) return .{ .key = key, .is_new = false };
-            }
+            if (self.locate(key).record != null) return .{ .key = key, .is_new = false };
             if (self.len == capacity) return error.QueueFull;
             return .{ .key = key, .is_new = true };
         }
         pub fn add(self: *Self, work: Work, policy: Policy) !Digest {
             const plan = try self.planAdd(work, policy);
             if (!plan.is_new) return plan.key;
-            self.records[self.len] = .{ .work = work, .key = plan.key };
-            self.len += 1;
+            self.appendRecord(.{ .work = work, .key = plan.key });
             return plan.key;
         }
         /// A versioned receipt adapter must never lease compatible work that
@@ -175,35 +192,33 @@ pub fn Book(comptime capacity: usize) type {
         }
         /// Trusted coordinator lookup for the signed-receipt gate; never exposed over transport.
         pub fn lookupWork(self: *const Self, key: Digest) ?Work {
-            for (self.records[0..self.len]) |r| if (std.mem.eql(u8, &r.key, &key)) return r.work;
-            return null;
+            const index = self.locate(key).record orelse return null;
+            return self.records[index].work;
         }
         /// Trusted local lookup only: does not establish result correctness.
         pub fn lookupRecorded(self: *const Self, key: Digest) ?Recorded {
-            for (self.records[0..self.len]) |r| {
-                if (r.status == .submitted and std.mem.eql(u8, &r.key, &key)) return .{
-                    .lease = .{ .task = r.key, .peer = r.peer, .epoch = r.epoch, .expires = r.expires },
-                    .result = r.result.?,
-                };
-            }
-            return null;
+            const index = self.locate(key).record orelse return null;
+            const r = &self.records[index];
+            if (r.status != .submitted) return null;
+            return .{
+                .lease = .{ .task = r.key, .peer = r.peer, .epoch = r.epoch, .expires = r.expires },
+                .result = r.result.?,
+            };
         }
         pub const SubmitPlan = struct { index: usize, submission: Submission };
         pub fn planSubmit(self: *const Self, lease: Lease, result: Result, now: u64) !SubmitPlan {
             if (now < self.last_tick) return error.ClockRewind;
-            for (self.records[0..self.len], 0..) |*r, index| {
-                if (!std.mem.eql(u8, &r.key, &lease.task)) continue;
-                if (r.epoch != lease.epoch or !std.mem.eql(u8, &r.peer, &lease.peer) or lease.expires != r.expires) return error.StaleLease;
-                if (std.mem.eql(u8, &result.artifact, &zero) or std.mem.eql(u8, &result.evidence, &zero)) return error.MissingIdentity;
-                if (r.status == .submitted) {
-                    const prev = r.result.?;
-                    if (std.mem.eql(u8, &prev.artifact, &result.artifact) and std.mem.eql(u8, &prev.evidence, &result.evidence)) return .{ .index = index, .submission = .duplicate };
-                    return error.ConflictingDuplicate;
-                }
-                if (r.status != .leased or now >= r.expires) return error.StaleLease;
-                return .{ .index = index, .submission = .recorded_unverified };
+            const index = self.locate(lease.task).record orelse return error.UnknownTask;
+            const r = &self.records[index];
+            if (r.epoch != lease.epoch or !std.mem.eql(u8, &r.peer, &lease.peer) or lease.expires != r.expires) return error.StaleLease;
+            if (std.mem.eql(u8, &result.artifact, &zero) or std.mem.eql(u8, &result.evidence, &zero)) return error.MissingIdentity;
+            if (r.status == .submitted) {
+                const prev = r.result.?;
+                if (std.mem.eql(u8, &prev.artifact, &result.artifact) and std.mem.eql(u8, &prev.evidence, &result.evidence)) return .{ .index = index, .submission = .duplicate };
+                return error.ConflictingDuplicate;
             }
-            return error.UnknownTask;
+            if (r.status != .leased or now >= r.expires) return error.StaleLease;
+            return .{ .index = index, .submission = .recorded_unverified };
         }
         pub fn submit(self: *Self, lease: Lease, result: Result, now: u64) !Submission {
             try self.advance(now);
@@ -354,7 +369,7 @@ fn restoreImpl(comptime capacity: usize, bytes: []const u8, policy: Policy, min_
         const work = try readWork(&r);
         try work.validate(policy);
         const key = work.digest();
-        if (book.find(key) != null) return error.InvalidCheckpoint;
+        if (book.locate(key).record != null) return error.InvalidCheckpoint;
         const status = std.enums.fromInt(Status, try r.number(u8)) orelse return error.InvalidCheckpoint;
         const epoch = try r.number(u64);
         const peer = try r.take(32);
@@ -384,8 +399,7 @@ fn restoreImpl(comptime capacity: usize, bytes: []const u8, policy: Policy, min_
                 item.result = .{ .artifact = artifact, .evidence = evidence };
             },
         }
-        book.records[book.len] = item;
-        book.len += 1;
+        book.appendRecord(item);
     }
     if (r.at != payload.len) return error.InvalidCheckpoint;
     return book;
