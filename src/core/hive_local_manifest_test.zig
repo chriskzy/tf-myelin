@@ -166,3 +166,98 @@ test "rotation crash boundaries keep either exact old or verified new manifest, 
     try t.expectEqual(next.seq + 1, owner.manifest.seq);
     try t.expect(owner.log.pending_anchor == null);
 }
+
+test "bounded batch add is byte-identical to sequential, including duplicates, and rejects invalid suffix before mutation" {
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path_a = try std.fs.path.join(alloc, &.{ root, "one.manifest" });
+    defer alloc.free(path_a);
+    const path_b = try std.fs.path.join(alloc, &.{ root, "two.manifest" });
+    defer alloc.free(path_b);
+    var serial = try m.Owner(4).create(alloc, t.io, tmp.dir, path_a, "serial.bin", policy, queue);
+    defer serial.close();
+    var batch = try m.Owner(4).create(alloc, t.io, tmp.dir, path_b, "batch.bin", policy, queue);
+    defer batch.close();
+    var other = work;
+    other.seed = 2;
+    var third = work;
+    third.seed = 3;
+    const jobs = [_]w.Work{ work, other, work, third };
+    var expected: [jobs.len]w.Digest = undefined;
+    for (jobs, 0..) |job, i| expected[i] = try serial.add(job);
+    const result = try batch.addBatch(&jobs);
+    try t.expectEqualSlices(w.Digest, &expected, result.keys[0..result.len]);
+    try t.expectEqual(serial.manifest.seq, batch.manifest.seq);
+    try t.expectEqual(serial.manifest.head, batch.manifest.head);
+    try t.expectEqual(@as(u64, 3), batch.manifest.seq);
+    const serial_path = try std.fs.path.join(alloc, &.{ root, "serial.bin" });
+    defer alloc.free(serial_path);
+    const serial_bytes = try j.readPrivateCheckpoint(alloc, t.io, serial_path);
+    defer alloc.free(serial_bytes);
+    const batch_path = try std.fs.path.join(alloc, &.{ root, "batch.bin" });
+    defer alloc.free(batch_path);
+    const batch_bytes = try j.readPrivateCheckpoint(alloc, t.io, batch_path);
+    defer alloc.free(batch_bytes);
+    try t.expectEqualSlices(u8, serial_bytes, batch_bytes);
+    const saved = batch.manifest;
+    var fourth = work;
+    fourth.seed = 4;
+    var fifth = work;
+    fifth.seed = 5;
+    try t.expectError(error.QueueFull, batch.addBatch(&.{ fourth, fifth }));
+    try t.expectEqual(saved, batch.manifest);
+    try t.expectEqual(@as(usize, 3), batch.log.state.book.len);
+    const current = try j.readPrivateCheckpoint(alloc, t.io, path_b);
+    defer alloc.free(current);
+    try t.expectEqual(saved, try m.Manifest.decode(current));
+    const no_change = try batch.addBatch(&.{ work, work });
+    try t.expectEqual(@as(usize, 2), no_change.len);
+    for (no_change.keys[no_change.len..]) |key| try t.expectEqual(@as(w.Digest, @splat(0)), key);
+    try t.expectEqual(saved, batch.manifest);
+    const oversized: [65]w.Work = @splat(work);
+    try t.expectError(error.BatchTooLarge, batch.addBatch(&oversized));
+    try t.expectEqual(saved, batch.manifest);
+}
+
+test "batch acknowledgement has exact restart fence and incomplete manifest refuses all synced new records" {
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "manifest.bin" });
+    defer alloc.free(path);
+    var owner = try m.Owner(8).create(alloc, t.io, tmp.dir, path, "one.bin", policy, queue);
+    var live = true;
+    defer if (live) owner.close();
+    var other = work;
+    other.seed = 2;
+    _ = try owner.addBatch(&.{ work, other });
+    const acknowledged = owner.manifest;
+    try t.expectEqual(@as(u64, 2), acknowledged.seq);
+    owner.close();
+    live = false;
+    owner = try m.Owner(8).open(alloc, t.io, tmp.dir, path, policy, queue, acknowledged.seq, acknowledged.tick, acknowledged.head);
+    live = true;
+    try t.expectEqual(acknowledged.seq + 1, owner.manifest.seq);
+    try t.expectEqual(@as(usize, 2), owner.log.state.book.len);
+    const before = owner.manifest;
+    var third = work;
+    third.seed = 3;
+    var fourth = work;
+    fourth.seed = 4;
+    // Full synced batch, but process stops before owner publishes manifest.
+    _ = try owner.log.addBatch(&.{ third, fourth });
+    try t.expectEqual(before.seq + 2, owner.log.state.seq);
+    const size = (try tmp.dir.statFile(t.io, "one.bin", .{})).size;
+    owner.close();
+    live = false;
+    try t.expectError(error.LogHeadMismatch, m.Owner(8).open(alloc, t.io, tmp.dir, path, policy, queue, before.seq, before.tick, before.head));
+    try t.expectEqual(size, (try tmp.dir.statFile(t.io, "one.bin", .{})).size);
+    const stored = try j.readPrivateCheckpoint(alloc, t.io, path);
+    defer alloc.free(stored);
+    try t.expectEqual(before, try m.Manifest.decode(stored));
+}

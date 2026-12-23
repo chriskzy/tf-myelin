@@ -159,6 +159,12 @@ pub fn Owner(comptime cap: usize) type {
             try self.commitHead();
             return id;
         }
+        pub fn addBatch(self: *Self, works: []const w.Work) !s.BatchAdd {
+            try self.healthy();
+            const result = try self.log.addBatch(works);
+            try self.commitHead();
+            return result;
+        }
         pub fn claim(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64) !?w.Lease {
             try self.healthy();
             const lease = try challenges.claimLog(cap, &self.log, permit, pins, envelope, now);
