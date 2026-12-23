@@ -92,6 +92,10 @@ pub fn Owner(comptime cap: usize) type {
         // explicitly installs its limits. The legacy manifest format remains
         // unchanged; missing startup configuration cannot become unlimited.
         producer_credit: ?w.ClaimCredit = null,
+        // In-memory immutable-by-contract provisioned key and independent
+        // trusted pin. New handles require explicit provisioning.
+        signer: ?response.ProvisionedSigner = null,
+        signer_pin: ?response.SignerPin = null,
 
         fn readExact(self: *const Self) !void {
             const bytes = try j.readPrivateCheckpoint(self.log.a, self.log.io, self.path);
@@ -144,6 +148,10 @@ pub fn Owner(comptime cap: usize) type {
             return self;
         }
         pub fn close(self: *Self) void {
+            if (self.signer) |*credential| credential.clear();
+            if (self.signer_pin) |*pin| std.crypto.secureZero(u8, std.mem.asBytes(pin));
+            self.signer = null;
+            self.signer_pin = null;
             self.log.close();
         }
         fn healthy(self: *Self) !void {
@@ -206,6 +214,32 @@ pub fn Owner(comptime cap: usize) type {
             try self.commitHead();
             return .{ .request = accepted.request, .claimed = accepted.claimed, .seq = self.manifest.seq, .head = self.manifest.head };
         }
+        /// Explicit trusted startup provision, once per owner handle.
+        /// This neither modifies the log nor stores a key in the manifest.
+        pub fn provisionSigner(self: *Self, owner_id: Digest, pair: crypto.MLDSA65.KeyPair) !void {
+            try self.healthy();
+            if (self.signer != null or self.signer_pin != null) return error.SignerAlreadyProvisioned;
+            var prepared = try response.ProvisionedSigner.prepare(self.manifest.queue, owner_id, pair);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&prepared));
+            self.signer = prepared.credential;
+            self.signer_pin = prepared.pin;
+        }
+        /// Same exact counted ACK and unknown-after-commit semantics, but
+        /// amortize the expensive key consistency signing preflight.
+        /// The expected owner remains a separate trusted caller input.
+        pub fn claimBatchProvisioned(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64, owner_id: Digest) ![response.envelope_bytes]u8 {
+            return self.claimBatchProvisionedWith(challenge_cap, challenges, permit, pins, envelope, now, owner_id, response.signTrusted);
+        }
+        fn claimBatchProvisionedWith(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64, owner_id: Digest, comptime sign: anytype) ![response.envelope_bytes]u8 {
+            try self.healthy();
+            const credit = try self.requireProducerCredit();
+            if (response.envelope_bytes > self.log.policy.max_receipt_bytes) return error.TransferBudget;
+            const pin = self.signer_pin orelse return error.SignerNotProvisioned;
+            const credential = if (self.signer) |*value| value else return error.SignerNotProvisioned;
+            var checked_pair = try credential.checkedPair(pin, self.manifest.queue, owner_id);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&checked_pair));
+            return self.claimBatchChecked(challenge_cap, challenges, permit, pins, envelope, now, credit, owner_id, checked_pair, sign);
+        }
         /// Transport-free signed v2 ACK. The trusted caller pins the owner
         /// signing identity independently of the worker's request. Preflight
         /// configuration, response size, and signing key before consuming the
@@ -220,6 +254,9 @@ pub fn Owner(comptime cap: usize) type {
             if (response.envelope_bytes > self.log.policy.max_receipt_bytes) return error.TransferBudget;
             var checked_pair = try response.validateSigner(owner_id, pair);
             defer std.crypto.secureZero(u8, std.mem.asBytes(&checked_pair));
+            return self.claimBatchChecked(challenge_cap, challenges, permit, pins, envelope, now, credit, owner_id, checked_pair, sign);
+        }
+        fn claimBatchChecked(self: *Self, comptime challenge_cap: usize, challenges: *h.Challenges(challenge_cap), permit: w.LocalPermit, pins: []const r.Worker, envelope: []const u8, now: u64, credit: w.ClaimCredit, owner_id: Digest, checked_pair: crypto.MLDSA65.KeyPair, comptime sign: anytype) ![response.envelope_bytes]u8 {
             const committed = try self.claimBatchConfigured(challenge_cap, challenges, permit, pins, envelope, now, credit);
             // This includes the exact unchanged-head/no-work case. If
             // rechecking or signing fails here, the claim was already
@@ -442,6 +479,75 @@ test "post-commit signing failure leaves durable grant and consumed nonce until 
     req.pull.nonce = after_expiry.nonce;
     const new_envelope = try h.signBatchPull(req, worker_key);
     const ack = try owner.claimBatchSigned(1, &challenges, permit, &pins, &new_envelope, 7, owner_id, owner_key);
+    var verifier = try response.Verifier(1).init(.{ .id = owner_id, .public_key = crypto.publicKeyB64(owner_key.public_key) }, queue, worker.id, policy, null);
+    try verifier.begin(after_expiry, &new_envelope, 7);
+    const receipt = try verifier.verify(&ack, 7);
+    try t.expectEqual(id1, receipt.claimed.leases[0].?.task);
+    try t.expectEqual(@as(u64, 2), receipt.claimed.leases[0].?.epoch);
+    try t.expectEqual(committed.seq + 1, receipt.stamp.seq);
+}
+
+test "provisioned post-commit signing failure leaves durable grant and consumed nonce until expiry" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "signed-unknown.manifest" });
+    defer alloc.free(path);
+    const policy: w.Policy = .{ .enabled = true };
+    const queue: Digest = @splat(31);
+    const work: w.Work = .{ .env = @splat(1), .model = @splat(2), .kernel_abi = @splat(3), .oracle = @splat(4), .operation = .matmul_q4k, .shape = .{ 32, 4096, 0, 0 }, .rank = 2, .tile = 64, .unroll = 4, .lanes = 8, .seed = 1, .receipt_bytes = q.envelope_bytes };
+    var owner = try Owner(3).create(alloc, t.io, tmp.dir, path, "events.bin", policy, queue);
+    defer owner.close();
+    const id1 = try owner.add(work);
+    var other = work;
+    other.seed = 2;
+    _ = try owner.add(other);
+    try owner.configureProducerCredit(.{ .max_live = 1, .max_receipt_bytes = work.receipt_bytes });
+    const owner_key = try crypto.generateDeterministic(@splat(41));
+    const owner_id = crypto.keyIdFromPublicKey(owner_key.public_key);
+    try owner.provisionSigner(owner_id, owner_key);
+    const worker_key = try crypto.generateDeterministic(@splat(42));
+    const worker: r.Worker = .{ .id = crypto.keyIdFromPublicKey(worker_key.public_key), .public_key = crypto.publicKeyB64(worker_key.public_key) };
+    const pins = [_]r.Worker{worker};
+    const permit: w.LocalPermit = .{ .consent = true, .foreground_busy = false, .thermal_ok = true, .memory_fit = true, .local_model = work.model, .env = work.env, .peer = worker.id };
+    var challenges = try h.Challenges(1).initForTesting(queue, @splat(52));
+    defer challenges.deinit();
+    const challenge = try challenges.issue(policy, &pins, worker.id, 1, 10);
+    var req: h.BatchPull = .{ .pull = .{ .coordinator = queue, .nonce = challenge.nonce, .peer = worker.id, .env = work.env, .model = work.model, .ttl = 5 }, .count = 1 };
+    const signed = try h.signBatchPull(req, worker_key);
+    const before = owner.manifest;
+    const size = (try owner.log.file.stat(t.io)).size;
+    const Fault = struct {
+        fn sign(_: response.Receipt, _: crypto.MLDSA65.KeyPair) ![response.envelope_bytes]u8 {
+            return error.InjectedSigningFailure;
+        }
+    };
+    // Private test-only hook: actual configured owner, auth, durable claim,
+    // exact manifest readback; only the final signing operation fails.
+    try t.expectError(error.PostCommitReplyUnknown, owner.claimBatchProvisionedWith(1, &challenges, permit, &pins, &signed, 2, owner_id, Fault.sign));
+    try t.expectEqual(before.seq + 1, owner.manifest.seq);
+    try t.expectEqual(size + l.record_bytes, (try owner.log.file.stat(t.io)).size);
+    const stored = try j.readPrivateCheckpoint(alloc, t.io, path);
+    defer alloc.free(stored);
+    try t.expectEqual(owner.manifest, try Manifest.decode(stored));
+    try t.expectEqual(w.CreditUse{ .live = 1, .receipt_bytes = work.receipt_bytes }, try owner.log.state.book.liveClaimCredit(worker.id, 2));
+    const committed = owner.manifest;
+    try t.expectError(error.StaleChallenge, owner.claimBatchProvisioned(1, &challenges, permit, &pins, &signed, 3, owner_id));
+    const later = try challenges.issue(policy, &pins, worker.id, 3, 10);
+    req.pull.nonce = later.nonce;
+    const another = try h.signBatchPull(req, worker_key);
+    try t.expectError(error.ClaimCreditExhausted, owner.claimBatchProvisioned(1, &challenges, permit, &pins, &another, 3, owner_id));
+    try t.expectEqual(committed, owner.manifest);
+    try t.expectEqual(size + l.record_bytes, (try owner.log.file.stat(t.io)).size);
+    // An explicit new request at exact expiry can receive the FIFO task
+    // under the next epoch. Nothing was automatically retransmitted.
+    const after_expiry = try challenges.issue(policy, &pins, worker.id, 7, 10);
+    req.pull.nonce = after_expiry.nonce;
+    const new_envelope = try h.signBatchPull(req, worker_key);
+    const ack = try owner.claimBatchProvisioned(1, &challenges, permit, &pins, &new_envelope, 7, owner_id);
     var verifier = try response.Verifier(1).init(.{ .id = owner_id, .public_key = crypto.publicKeyB64(owner_key.public_key) }, queue, worker.id, policy, null);
     try verifier.begin(after_expiry, &new_envelope, 7);
     const receipt = try verifier.verify(&ack, 7);
