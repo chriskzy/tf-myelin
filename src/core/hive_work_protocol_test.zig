@@ -263,3 +263,110 @@ test "lease and submission preflight is read-only and preserves exact transition
     try t.expectError(error.NotAllowed, book.claim(policy, good, 50, 0));
     try t.expectEqual(@as(u64, 50), book.last_tick);
 }
+
+test "derived digest index preserves collision handling, queue order, and checkpoint restore" {
+    const p: w.Policy = .{ .enabled = true };
+    var book: w.Book(4) = .{};
+    // Four deliberately colliding initial buckets. Full SHA-256 identity,
+    // not the bucket prefix, determines duplicates and lookup results.
+    var selected: [4]w.Work = undefined;
+    var keys: [4]w.Digest = undefined;
+    var count: usize = 0;
+    var seed: u64 = 0;
+    while (count < selected.len) : (seed += 1) {
+        var candidate = work();
+        candidate.seed = seed;
+        const key = candidate.digest();
+        if (std.mem.readInt(u64, key[0..8], .little) % 8 != 7) continue;
+        selected[count] = candidate;
+        keys[count] = try book.add(candidate, p);
+        count += 1;
+    }
+    try t.expect(@hasField(w.Book(4), "index_slots"));
+    for (selected, keys) |item, key| {
+        try t.expectEqual(item, book.lookupWork(key).?);
+        try t.expectEqual(key, try book.add(item, p));
+    }
+    try t.expectEqual(@as(usize, 4), book.len);
+    var absent = work();
+    absent.seed = seed + 1;
+    try t.expect(book.lookupWork(absent.digest()) == null);
+    try t.expectError(error.QueueFull, book.add(absent, p));
+    const lease = (try book.claim(p, permit(5), 1, 10)).?;
+    try t.expectEqual(keys[0], lease.task);
+    const receipt: w.Result = .{ .artifact = ids.id(7), .evidence = ids.id(8) };
+    try t.expectEqual(w.Submission.recorded_unverified, try book.submit(lease, receipt, 2));
+    const before = try w.checkpoint(4, &book, t.allocator);
+    defer t.allocator.free(before);
+    var restored = try w.restoreSegmentBase(4, before, p, 2);
+    const after = try w.checkpoint(4, &restored, t.allocator);
+    defer t.allocator.free(after);
+    try t.expectEqualSlices(u8, before, after);
+    for (selected, keys) |item, key| try t.expectEqual(item, restored.lookupWork(key).?);
+    try t.expectEqual(receipt, restored.lookupRecorded(keys[0]).?.result);
+    try t.expectEqual(w.Submission.duplicate, try restored.submit(lease, receipt, 2));
+    try t.expectEqual(keys[1], (try restored.claim(p, permit(5), 3, 10)).?.task);
+    // A maliciously rehashed checkpoint carrying duplicate work must still
+    // be rejected; the derived index does not become an admission shortcut.
+    const duplicate = try t.allocator.dupe(u8, before);
+    defer t.allocator.free(duplicate);
+    const header = 20;
+    const record_size = 278;
+    @memcpy(duplicate[header + record_size ..][0..w.work_wire_bytes], duplicate[header..][0..w.work_wire_bytes]);
+    std.crypto.hash.sha2.Sha256.hash(duplicate[0 .. duplicate.len - 32], duplicate[duplicate.len - 32 ..][0..32], .{});
+    try t.expectError(error.InvalidCheckpoint, w.restoreSegmentBase(4, duplicate, p, 2));
+}
+
+test "all 4096 bucket sequences preserve exact digest identity and ordering" {
+    const p: w.Policy = .{ .enabled = true };
+    var candidates: [8][5]w.Work = undefined;
+    var counts: [8]usize = @splat(0);
+    var remaining: usize = 40;
+    var seed: u64 = 0;
+    while (remaining != 0) : (seed += 1) {
+        var candidate = work();
+        candidate.seed = seed;
+        const key = candidate.digest();
+        const bucket: usize = @intCast(std.mem.readInt(u64, key[0..8], .little) % 8);
+        if (counts[bucket] == 5) continue;
+        candidates[bucket][counts[bucket]] = candidate;
+        counts[bucket] += 1;
+        remaining -= 1;
+    }
+    for (0..4096) |sequence| {
+        var book: w.Book(4) = .{};
+        var selected: [4]w.Work = undefined;
+        var keys: [4]w.Digest = undefined;
+        var code = sequence;
+        for (0..4) |i| {
+            selected[i] = candidates[code % 8][i];
+            code /= 8;
+            keys[i] = try book.add(selected[i], p);
+            try t.expectEqual(selected[i].digest(), keys[i]);
+        }
+        for (0..4) |i| {
+            try t.expectEqual(selected[i], book.lookupWork(keys[i]).?);
+            try t.expectEqual(keys[i], try book.add(selected[i], p));
+        }
+        for (0..8) |bucket| {
+            const absent = candidates[bucket][4];
+            try t.expect(book.lookupWork(absent.digest()) == null);
+            try t.expectError(error.QueueFull, book.add(absent, p));
+        }
+        const wire = try w.checkpoint(4, &book, t.allocator);
+        defer t.allocator.free(wire);
+        var restored = try w.restoreSegmentBase(4, wire, p, 0);
+        const replay = try w.checkpoint(4, &restored, t.allocator);
+        defer t.allocator.free(replay);
+        try t.expectEqualSlices(u8, wire, replay);
+        for (0..4) |i| {
+            try t.expectEqual(selected[i], restored.lookupWork(keys[i]).?);
+            const lease = (try restored.claim(p, permit(5), @intCast(i * 2 + 1), 20)).?;
+            try t.expectEqual(keys[i], lease.task);
+            const receipt: w.Result = .{ .artifact = ids.id(7), .evidence = ids.id(8) };
+            try t.expectEqual(w.Submission.recorded_unverified, try restored.submit(lease, receipt, @intCast(i * 2 + 2)));
+            try t.expectEqual(receipt, restored.lookupRecorded(keys[i]).?.result);
+            try t.expectEqual(w.Submission.duplicate, try restored.submit(lease, receipt, @intCast(i * 2 + 2)));
+        }
+    }
+}
