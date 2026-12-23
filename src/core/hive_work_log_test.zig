@@ -114,3 +114,81 @@ test "full catalogue wire bytes per transition stay constant" {
     try t.expectEqual(@as(usize, 284724), snapshot.len);
     try t.expect(snapshot.len / l.record_bytes > 1023);
 }
+
+test "trusted segment anchor preserves live queue, sequence and exact replay" {
+    const a = t.allocator;
+    var ref: w.Book(4) = .{};
+    var whole: R = .{};
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    _ = try ref.add(work0, policy);
+    try apply(&bytes, &whole, 0, .{ .add = work0 }, &ref);
+    var work1 = work0;
+    work1.seed += 1;
+    _ = try ref.add(work1, policy);
+    try apply(&bytes, &whole, 0, .{ .add = work1 }, &ref);
+    const first = try ref.claim(policy, permit(@splat(5)), 1, 20);
+    try apply(&bytes, &whole, 1, .{ .claim = .{ .permit = permit(@splat(5)), .ttl = 20, .expected = first } }, &ref);
+    const anchor = try whole.anchor(a, policy);
+    defer a.free(anchor);
+    const trust = anchor[anchor.len - 32 ..][0..32].*;
+    var rotated = try R.fromAnchor(policy, anchor, trust);
+    try t.expectEqual(whole.seq, rotated.base_seq);
+    try expectBook(&rotated.book, &whole.book);
+    const result: w.Result = .{ .artifact = @splat(8), .evidence = @splat(9) };
+    // A checkpoint rotation in the same coordinator preserves live leases.
+    const status = try ref.submit(first.?, result, 2);
+    const f1 = try l.encode(whole.seq + 1, whole.last_hash, 2, policy, .{ .submit = .{ .lease = first.?, .result = result, .expected = status } });
+    try apply(&bytes, &whole, 2, .{ .submit = .{ .lease = first.?, .result = result, .expected = status } }, &ref);
+    rotated = try rotated.applied(a, policy, &f1);
+    const second = try ref.claim(policy, permit(@splat(6)), 3, 30);
+    const f2 = try l.encode(whole.seq + 1, whole.last_hash, 3, policy, .{ .claim = .{ .permit = permit(@splat(6)), .ttl = 30, .expected = second } });
+    try apply(&bytes, &whole, 3, .{ .claim = .{ .permit = permit(@splat(6)), .ttl = 30, .expected = second } }, &ref);
+    rotated = try rotated.applied(a, policy, &f2);
+    const tail = f1 ++ f2;
+    const replayed = try R.replaySegment(a, policy, anchor, trust, &tail, whole.seq, 3, whole.last_hash);
+    try expectBook(&replayed.book, &whole.book);
+    try expectBook(&rotated.book, &whole.book);
+    try t.expectEqual(whole.last_hash, replayed.last_hash);
+    // Reopening with explicit restart must still fence the live second lease.
+    const restart = try l.encode(rotated.seq + 1, rotated.last_hash, 3, policy, .{ .restart = {} });
+    rotated = try rotated.applied(a, policy, &restart);
+    try t.expectError(error.StaleLease, rotated.applied(a, policy, &try l.encode(rotated.seq + 1, rotated.last_hash, 4, policy, .{ .submit = .{ .lease = second.?, .result = result, .expected = .recorded_unverified } })));
+    try t.expectError(error.LogRollback, R.replaySegment(a, policy, anchor, trust, &f1, whole.seq, 0, null));
+    try t.expectError(error.LogHeadMismatch, R.replaySegment(a, policy, anchor, trust, &tail, 0, 0, @splat(1)));
+    try t.expectError(error.LogSequence, R.replaySegment(a, policy, anchor, trust, &f2, 0, 0, null));
+    try t.expectError(error.CorruptLogTail, R.replaySegment(a, policy, anchor, trust, tail[0 .. tail.len - 1], 0, 0, null));
+    var other_policy = policy;
+    other_policy.max_tile += 1;
+    try t.expectError(error.LogPolicyMismatch, R.fromAnchor(other_policy, anchor, trust));
+    try t.expectError(error.LogPolicyMismatch, rotated.anchor(a, other_policy));
+    const policy_change = try l.encode(rotated.seq + 1, rotated.last_hash, 0, other_policy, .{ .add = work0 });
+    try t.expectError(error.LogPolicyMismatch, rotated.applied(a, other_policy, &policy_change));
+    try t.expectError(error.AnchorMismatch, R.fromAnchor(policy, anchor, @splat(0)));
+    for (anchor, 0..) |byte, i| {
+        anchor[i] = byte ^ 1;
+        if (R.fromAnchor(policy, anchor, trust)) |_| return error.MutantAccepted else |_| {}
+        anchor[i] = byte;
+    }
+}
+
+test "new segment bounds by local records without resetting the global sequence" {
+    const a = t.allocator;
+    var state: R = .{};
+    const first = try l.encode(1, state.last_hash, 0, policy, .{ .add = work0 });
+    state = try state.applied(a, policy, &first);
+    state.seq = l.max_records;
+    state.last_hash = @splat(3);
+    const next = try l.encode(state.seq + 1, state.last_hash, 0, policy, .{ .add = work0 });
+    try t.expectError(error.LogSequence, state.applied(a, policy, &next));
+    const anchor = try state.anchor(a, policy);
+    defer a.free(anchor);
+    const trust = anchor[anchor.len - 32 ..][0..32].*;
+    const start = try R.fromAnchor(policy, anchor, trust);
+    const advanced = try start.applied(a, policy, &next);
+    try t.expectEqual(l.max_records + 1, advanced.seq);
+    try t.expectEqual(l.max_records, advanced.base_seq);
+    var overflow = advanced;
+    overflow.seq = std.math.maxInt(u64);
+    try t.expectError(error.LogSequence, overflow.applied(a, policy, &next));
+}

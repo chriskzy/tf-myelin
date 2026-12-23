@@ -107,3 +107,90 @@ test "failed write poisons handle and leaves state and log bytes unchanged" {
     try t.expectEqualSlices(u8, before, after);
     try t.expectEqual(@as(u64, l.record_bytes), (try tmp.dir.statFile(t.io, "events.bin", .{})).size);
 }
+
+test "synced rotation holds acknowledgements until manifest activation and reopens exactly" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var log = try s.LocalLog(4).create(a, t.io, tmp.dir, "first.bin", policy);
+    var live = true;
+    defer if (live) log.close();
+    _ = try log.add(work0);
+    var work1 = work0;
+    work1.seed += 1;
+    _ = try log.add(work1);
+    const first = try log.claim(permit(@splat(5)), 1, 20);
+    const old_seq = log.state.seq;
+    const ref = log.state.book;
+    try t.expectError(error.UnsafePath, log.prepareRotation(tmp.dir, "../bad"));
+    const trust = try log.prepareRotation(tmp.dir, "next.bin");
+    try t.expectEqual(old_seq, log.state.base_seq);
+    try expectBook(&log.state.book, &ref);
+    try t.expectEqual(old_seq * l.record_bytes, (try tmp.dir.statFile(t.io, "first.bin", .{})).size);
+    const result: w.Result = .{ .artifact = @splat(8), .evidence = @splat(9) };
+    try t.expectError(error.RotationPending, log.submit(first.?, result, 2));
+    try t.expectError(error.AnchorMismatch, log.activatePrepared(@splat(0)));
+    try t.expectError(error.RotationPending, log.claim(permit(@splat(6)), 2, 20));
+    try log.activatePrepared(trust);
+    // Live coordinator rotation retains the first lease.
+    try t.expectEqual(w.Submission.recorded_unverified, try log.submit(first.?, result, 2));
+    const second = try log.claim(permit(@splat(6)), 3, 20);
+    const before_reopen = log.state;
+    const size = (try tmp.dir.statFile(t.io, "next.bin", .{})).size;
+    try t.expectEqual(log.data_offset + 2 * l.record_bytes, size);
+    log.close();
+    live = false;
+    try t.expectError(error.AnchorMismatch, s.LocalLog(4).openSegment(a, t.io, tmp.dir, "next.bin", policy, @splat(0), before_reopen.seq, 3, before_reopen.last_hash));
+    try t.expectEqual(size, (try tmp.dir.statFile(t.io, "next.bin", .{})).size);
+    var reopened = try s.LocalLog(4).openSegment(a, t.io, tmp.dir, "next.bin", policy, trust, before_reopen.seq, 3, before_reopen.last_hash);
+    defer reopened.close();
+    try t.expectEqual(before_reopen.seq + 1, reopened.state.seq);
+    try t.expectError(error.StaleLease, reopened.submit(second.?, result, 4));
+    try t.expectEqual(w.Submission.duplicate, try reopened.submit(first.?, result, 4));
+    const new = try reopened.claim(permit(@splat(7)), 4, 20);
+    try t.expectEqual(second.?.epoch + 1, new.?.epoch);
+    try t.expectEqual(second.?.task, new.?.task);
+    // A second rotation retains the monotonic global sequence and old file.
+    const trust2 = try reopened.prepareRotation(tmp.dir, "third.bin");
+    try t.expectEqual(reopened.state.seq, reopened.state.base_seq);
+    try t.expectError(error.RotationPending, reopened.submit(new.?, result, 5));
+    try reopened.activatePrepared(trust2);
+    try t.expectEqual(w.Submission.recorded_unverified, try reopened.submit(new.?, result, 5));
+}
+
+test "rotation creation and malformed suffix fail closed without deleting old segment" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var log = try s.LocalLog(4).create(a, t.io, tmp.dir, "first.bin", policy);
+    var live = true;
+    defer if (live) log.close();
+    _ = try log.add(work0);
+    try t.expectError(error.PathAlreadyExists, log.prepareRotation(tmp.dir, "first.bin"));
+    try t.expectEqual(@as(u64, 1), log.state.seq);
+    const trust = try log.prepareRotation(tmp.dir, "next.bin");
+    try log.activatePrepared(trust);
+    const at = log.data_offset;
+    try log.file.writePositionalAll(t.io, &.{0xaa}, at);
+    try t.expectError(error.LogSizeChanged, log.claim(permit(@splat(4)), 1, 10));
+    log.close();
+    live = false;
+    try t.expectError(error.CorruptLogTail, s.LocalLog(4).openSegment(a, t.io, tmp.dir, "next.bin", policy, trust, 1, 0, null));
+    try t.expectEqual(@as(u64, l.record_bytes), (try tmp.dir.statFile(t.io, "first.bin", .{})).size);
+    try t.expectEqual(at + 1, (try tmp.dir.statFile(t.io, "next.bin", .{})).size);
+}
+
+test "prepared rotation refuses corruption before thawing" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var log = try s.LocalLog(4).create(a, t.io, tmp.dir, "first.bin", policy);
+    defer log.close();
+    _ = try log.add(work0);
+    const trust = try log.prepareRotation(tmp.dir, "next.bin");
+    // Change a byte inside the prepared anchor without changing file size.
+    try log.file.writePositionalAll(t.io, &.{0xff}, 24);
+    try t.expectError(error.AnchorMismatch, log.activatePrepared(trust));
+    try t.expectError(error.RotationPending, log.claim(permit(@splat(4)), 1, 10));
+    try t.expectEqual(@as(u64, l.record_bytes), (try tmp.dir.statFile(t.io, "first.bin", .{})).size);
+}
